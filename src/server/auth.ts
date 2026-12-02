@@ -59,7 +59,9 @@ export function safeReturnTo(env: Env, value: string | undefined | null): string
 	try {
 		const url = new URL(value, env.APP_ORIGIN);
 		if (url.origin !== env.APP_ORIGIN) return "/";
-		return url.pathname + url.search + url.hash;
+		// Normalising can leave a path that itself starts with "//" (from "/.//host"); never hand that back.
+		const path = url.pathname + url.search + url.hash;
+		return path.startsWith("//") ? "/" : path;
 	} catch {
 		return "/";
 	}

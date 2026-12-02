@@ -304,10 +304,71 @@ async function knownBlobs(env: Env, artifactId: string): Promise<Set<string>> {
 	return new Set(results.map((r) => r.sha256));
 }
 
-/** Deletes blobs written for a version that was never committed, unless a version has come to refer to them since. */
-async function discardBlobs(env: Env, artifactId: string, shas: string[]) {
+function quotaError(env: Env) {
+	return new ArtifactError(
+		`Storage limit reached: this account can hold ${env.STORAGE_LIMIT_GB} GB, counting old versions and trash. ` +
+			"Delete artifacts or empty the trash to make room.",
+		413,
+	);
+}
+
+const WRITE_LOCK_MS = 15 * 60 * 1000;
+
+/** Held while one request changes an artifact's files. */
+interface WriteLock {
+	/** Whether this request still holds the lock (it expires if the request outlives WRITE_LOCK_MS). */
+	held(): Promise<boolean>;
+}
+
+/**
+ * Runs `fn` as the only file-changing update of this artifact; a second one gets a 409 straight away.
+ *
+ * An upload writes its blobs before its version is committed and removes them again if that fails. Blob keys
+ * are the content's hash, so two uploads of the same new bytes share a key: without the lock, one that fails
+ * could delete the blob the other is about to commit. The lock is a row with an expiry, so a request that
+ * dies frees it. Check ownership before calling: otherwise anyone could hold up someone else's artifact.
+ */
+async function withWriteLock<T>(env: Env, artifactId: string, fn: (lock: WriteLock) => Promise<T>): Promise<T> {
+	const holder = randomId(16);
+	const now = Date.now();
+	const row = await env.DB.prepare(
+		`INSERT INTO artifact_write_locks (artifact_id, holder, expires_at) VALUES (?1, ?2, ?3)
+		 ON CONFLICT (artifact_id) DO UPDATE SET holder = ?2, expires_at = ?3 WHERE expires_at <= ?4
+		 RETURNING holder`,
+	)
+		.bind(artifactId, holder, now + WRITE_LOCK_MS, now)
+		.first<{ holder: string }>();
+	if (row?.holder !== holder) {
+		throw new ArtifactError("Another change to this artifact is in progress; try again in a moment", 409);
+	}
+	const lock: WriteLock = {
+		held: async () =>
+			!!(await env.DB.prepare(`SELECT 1 FROM artifact_write_locks WHERE artifact_id = ? AND holder = ? AND expires_at > ?`)
+				.bind(artifactId, holder, Date.now())
+				.first()),
+	};
+	try {
+		return await fn(lock);
+	} finally {
+		await env.DB.prepare(`DELETE FROM artifact_write_locks WHERE artifact_id = ? AND holder = ?`)
+			.bind(artifactId, holder)
+			.run()
+			.catch((err) => console.error(`Releasing the write lock on artifact ${artifactId} failed:`, err));
+	}
+}
+
+/**
+ * Deletes blobs written for a version that was never committed, skipping any a version refers to. Needs the
+ * artifact's write lock: while it is held, no other upload can be between writing a blob and committing it.
+ * If the lock has been lost, the blobs are left where they are rather than risk deleting one in use.
+ */
+async function discardBlobs(env: Env, artifactId: string, shas: string[], lock: WriteLock) {
 	if (!shas.length) return;
 	try {
+		if (!(await lock.held())) {
+			console.warn(`Lost the write lock on artifact ${artifactId}; leaving ${shas.length} uncommitted file(s) in storage`);
+			return;
+		}
 		const referenced = await knownBlobs(env, artifactId);
 		const keys = shas.filter((sha) => !referenced.has(sha)).map((sha) => blobKey(artifactId, sha));
 		for (let i = 0; i < keys.length; i += 1000) await env.FILES.delete(keys.slice(i, i + 1000));
@@ -316,16 +377,10 @@ async function discardBlobs(env: Env, artifactId: string, shas: string[]) {
 	}
 }
 
-interface Stored {
-	files: StoredFile[];
-	/** sha256 of the blobs this call wrote, i.e. ones the artifact did not already have. */
-	created: string[];
-	newBytes: number;
-}
-
 /**
  * Writes the given files to R2. Blobs the artifact already has (`known`) are not written again and cost no
- * quota. If anything fails, including running out of `budget`, the blobs written so far are removed.
+ * quota. Every blob it does write is added to `created` as it goes, so the caller can remove them if the
+ * version is not committed, including when this throws part-way.
  */
 async function storeFiles(
 	env: Env,
@@ -333,41 +388,31 @@ async function storeFiles(
 	inputs: FileInput[],
 	known: Set<string>,
 	budget: number,
-): Promise<Stored> {
+	created: string[] = [],
+): Promise<{ files: StoredFile[]; newBytes: number }> {
 	const seen = new Set<string>();
 	const files: StoredFile[] = [];
-	const created: string[] = [];
 	let newBytes = 0;
-	try {
-		for (const input of inputs) {
-			const path = normalizePath(input.path);
-			if (seen.has(path)) throw new ArtifactError(`Duplicate path "${path}"`);
-			seen.add(path);
-			const loaded = { ...input, path };
-			const bytes = await loadBytes(env, loaded);
-			if (bytes.byteLength > LIMITS.maxFileBytes) throw new ArtifactError(`${path}: file exceeds ${mb(LIMITS.maxFileBytes)}`, 413);
-			const sha256 = await sha256Hex(bytes);
-			const content_type = loaded.content_type?.trim() || contentTypeFor(path);
-			if (!known.has(sha256)) {
-				if (newBytes + bytes.byteLength > budget) {
-					throw new ArtifactError(
-						`Storage limit reached: this account can hold ${env.STORAGE_LIMIT_GB} GB, counting old versions and trash. ` +
-							"Delete artifacts or empty the trash to make room.",
-						413,
-					);
-				}
-				await env.FILES.put(blobKey(artifactId, sha256), bytes, { httpMetadata: { contentType: content_type } });
-				known.add(sha256);
-				created.push(sha256);
-				newBytes += bytes.byteLength;
-			}
-			files.push({ path, content_type, size: bytes.byteLength, sha256 });
+	for (const input of inputs) {
+		const path = normalizePath(input.path);
+		if (seen.has(path)) throw new ArtifactError(`Duplicate path "${path}"`);
+		seen.add(path);
+		const loaded = { ...input, path };
+		const bytes = await loadBytes(env, loaded);
+		if (bytes.byteLength > LIMITS.maxFileBytes) throw new ArtifactError(`${path}: file exceeds ${mb(LIMITS.maxFileBytes)}`, 413);
+		const sha256 = await sha256Hex(bytes);
+		const content_type = loaded.content_type?.trim() || contentTypeFor(path);
+		if (!known.has(sha256)) {
+			// An early answer; the limit is enforced for real when the version is committed (writeVersion).
+			if (newBytes + bytes.byteLength > budget) throw quotaError(env);
+			await env.FILES.put(blobKey(artifactId, sha256), bytes, { httpMetadata: { contentType: content_type } });
+			known.add(sha256);
+			created.push(sha256);
+			newBytes += bytes.byteLength;
 		}
-	} catch (err) {
-		await discardBlobs(env, artifactId, created);
-		throw err;
+		files.push({ path, content_type, size: bytes.byteLength, sha256 });
 	}
-	return { files, created, newBytes };
+	return { files, newBytes };
 }
 
 /** The password for a protected link: required, and long enough that guessing through the rate limit is hopeless. */
@@ -410,9 +455,23 @@ async function writeVersion(
 	files: StoredFile[],
 	meta: { entry: string; kind: ArtifactKind; message: string; source: string; model: string; size: number; now: number },
 	around: { before?: D1PreparedStatement[]; after?: D1PreparedStatement[] },
+	/** Whose storage this version counts against, and how many bytes it adds. */
+	quota: { userId: string; newBytes: number },
 ) {
+	const limit = storageLimit(env);
+	const metered = quota.newBytes > 0 && limit !== Number.POSITIVE_INFINITY;
 	// D1 runs a batch as one transaction, so the version is all-or-nothing.
 	const statements = [
+		// The storage limit is checked here, inside the transaction, so parallel uploads can't each pass on a stale
+		// reading of the account's usage. storage_guard's CHECK fails the whole batch if this version doesn't fit.
+		...(metered
+			? [
+					env.DB.prepare(
+						`INSERT INTO storage_guard (within_limit)
+						 SELECT (SELECT COALESCE(SUM(stored_bytes), 0) FROM artifacts WHERE user_id = ?) + ? <= ?`,
+					).bind(quota.userId, quota.newBytes, limit),
+				]
+			: []),
 		...(around.before ?? []),
 		env.DB.prepare(
 			`INSERT INTO artifact_versions (artifact_id, version, entry, kind, message, source, model, size_bytes, file_count, created_at)
@@ -424,10 +483,12 @@ async function writeVersion(
 			).bind(artifactId, version, f.path, f.content_type, f.size, f.sha256),
 		),
 		...(around.after ?? []),
+		...(metered ? [env.DB.prepare(`DELETE FROM storage_guard`)] : []),
 	];
 	try {
 		await env.DB.batch(statements);
 	} catch (err) {
+		if (String(err).includes("CHECK constraint failed")) throw quotaError(env);
 		if (String(err).includes("UNIQUE") || String(err).includes("PRIMARY KEY")) {
 			throw new ArtifactError("The artifact was changed concurrently; fetch it again and retry", 409);
 		}
@@ -494,6 +555,7 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 			files,
 			{ entry: entry.path, kind, message: input.message ?? "Created", source, model, size, now },
 			{ before: [insert] },
+			{ userId, newBytes },
 		);
 	} catch (err) {
 		// Nothing was committed under this new id, so everything stored for it can go.
@@ -534,25 +596,30 @@ export async function updateArtifact(env: Env, userId: string, id: string, input
 		return getOwnedArtifact(env, userId, id);
 	}
 
-	const uploads = input.files ?? [];
-	const stored: Stored = uploads.length
-		? await storeFiles(env, id, uploads, await knownBlobs(env, id), await storageBudget(env, userId))
-		: { files: [], created: [], newBytes: 0 };
-	try {
-		const merged = new Map<string, StoredFile>();
-		if (!input.replace_all) {
-			for (const f of await listFiles(env, id, art.current_version)) merged.set(f.path, f);
+	return withWriteLock(env, id, async (lock) => {
+		// Read it again now that no other upload can commit a version underneath this one.
+		const current = await getOwnedArtifact(env, userId, id);
+		const created: string[] = [];
+		try {
+			const uploads = input.files ?? [];
+			const stored = uploads.length
+				? await storeFiles(env, id, uploads, await knownBlobs(env, id), await storageBudget(env, userId), created)
+				: { files: [], newBytes: 0 };
+			const merged = new Map<string, StoredFile>();
+			if (!input.replace_all) {
+				for (const f of await listFiles(env, id, current.current_version)) merged.set(f.path, f);
+			}
+			for (const p of input.delete_paths ?? []) {
+				const path = normalizePath(p);
+				if (!merged.delete(path) && !input.replace_all) throw new ArtifactError(`Cannot delete "${path}": no such file`);
+			}
+			for (const f of stored.files) merged.set(f.path, f);
+			return await commitVersion(env, current, [...merged.values()], input, stored.newBytes);
+		} catch (err) {
+			await discardBlobs(env, id, created, lock);
+			throw err;
 		}
-		for (const p of input.delete_paths ?? []) {
-			const path = normalizePath(p);
-			if (!merged.delete(path) && !input.replace_all) throw new ArtifactError(`Cannot delete "${path}": no such file`);
-		}
-		for (const f of stored.files) merged.set(f.path, f);
-		return await commitVersion(env, art, [...merged.values()], input, stored.newBytes);
-	} catch (err) {
-		await discardBlobs(env, id, stored.created);
-		throw err;
-	}
+	});
 }
 
 async function commitVersion(
@@ -587,6 +654,7 @@ async function commitVersion(
 				).bind(version, entry.path, kind, size, newBytes, files.length, title, description, source, model, now, art.id, art.current_version),
 			],
 		},
+		{ userId: art.user_id, newBytes },
 	);
 	return (await env.DB.prepare(`SELECT * FROM artifacts WHERE id = ?`).bind(art.id).first<ArtifactRow>())!;
 }
@@ -605,39 +673,44 @@ export async function editArtifactFile(
 	edits: TextEdit[],
 	meta: { message?: string; source?: string; model?: string },
 ): Promise<ArtifactRow> {
-	const art = await getOwnedArtifact(env, userId, id);
+	await getOwnedArtifact(env, userId, id);
 	const target = normalizePath(path);
-	const files = await listFiles(env, id, art.current_version);
-	const file = files.find((f) => f.path === target);
-	if (!file) throw new ArtifactError(`No file "${target}" in artifact ${id}`, 404);
-	if (!isTextType(file.content_type)) throw new ArtifactError(`"${target}" is not a text file`);
-	const obj = await env.FILES.get(blobKey(id, file.sha256));
-	if (!obj) throw new ArtifactError(`File body for "${target}" is missing`, 404);
-	let text = await obj.text();
-	edits.forEach((edit, i) => {
-		if (!edit.old_str) throw new ArtifactError(`Edit ${i + 1}: old_str must not be empty`);
-		const first = text.indexOf(edit.old_str);
-		if (first === -1) throw new ArtifactError(`Edit ${i + 1}: old_str not found in ${target}`);
-		if (text.indexOf(edit.old_str, first + 1) !== -1) {
-			throw new ArtifactError(`Edit ${i + 1}: old_str occurs more than once in ${target}; include more context`);
+	return withWriteLock(env, id, async (lock) => {
+		const art = await getOwnedArtifact(env, userId, id);
+		const files = await listFiles(env, id, art.current_version);
+		const file = files.find((f) => f.path === target);
+		if (!file) throw new ArtifactError(`No file "${target}" in artifact ${id}`, 404);
+		if (!isTextType(file.content_type)) throw new ArtifactError(`"${target}" is not a text file`);
+		const obj = await env.FILES.get(blobKey(id, file.sha256));
+		if (!obj) throw new ArtifactError(`File body for "${target}" is missing`, 404);
+		let text = await obj.text();
+		edits.forEach((edit, i) => {
+			if (!edit.old_str) throw new ArtifactError(`Edit ${i + 1}: old_str must not be empty`);
+			const first = text.indexOf(edit.old_str);
+			if (first === -1) throw new ArtifactError(`Edit ${i + 1}: old_str not found in ${target}`);
+			if (text.indexOf(edit.old_str, first + 1) !== -1) {
+				throw new ArtifactError(`Edit ${i + 1}: old_str occurs more than once in ${target}; include more context`);
+			}
+			text = text.slice(0, first) + edit.new_str + text.slice(first + edit.old_str.length);
+		});
+		const created: string[] = [];
+		try {
+			const stored = await storeFiles(
+				env,
+				id,
+				[{ path: target, content: text, content_type: file.content_type }],
+				await knownBlobs(env, id),
+				await storageBudget(env, userId),
+				created,
+			);
+			const next = files.map((f) => (f.path === target ? stored.files[0]! : f));
+			const note = { message: meta.message ?? `Edited ${target}`, source: meta.source, model: meta.model };
+			return await commitVersion(env, art, next, note, stored.newBytes);
+		} catch (err) {
+			await discardBlobs(env, id, created, lock);
+			throw err;
 		}
-		text = text.slice(0, first) + edit.new_str + text.slice(first + edit.old_str.length);
 	});
-	const stored = await storeFiles(
-		env,
-		id,
-		[{ path: target, content: text, content_type: file.content_type }],
-		await knownBlobs(env, id),
-		await storageBudget(env, userId),
-	);
-	try {
-		const next = files.map((f) => (f.path === target ? stored.files[0]! : f));
-		const note = { message: meta.message ?? `Edited ${target}`, source: meta.source, model: meta.model };
-		return await commitVersion(env, art, next, note, stored.newBytes);
-	} catch (err) {
-		await discardBlobs(env, id, stored.created);
-		throw err;
-	}
 }
 
 /** Copies an old version's files and entry into a new current version. Nothing is deleted. */

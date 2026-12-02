@@ -12,8 +12,8 @@ import {
 	updateArtifact,
 } from "../src/server/artifacts.ts";
 import { safeReturnTo, sessionCookieName } from "../src/server/auth.ts";
-import { randomId, sha256Hex } from "../src/server/crypto.ts";
-import { ensureSchema, STORED_BYTES_BACKFILL } from "../src/server/db.ts";
+import { randomId, sha256Hex, signToken } from "../src/server/crypto.ts";
+import { ensureSchema, REVOKE_PASSWORD_LINKS, STORED_BYTES_BACKFILL } from "../src/server/db.ts";
 import worker from "../src/server/index.ts";
 import { createToken, tokenExpiry } from "../src/server/tokens.ts";
 
@@ -65,6 +65,7 @@ describe("where sign-in may send the browser", () => {
 			`/${TAB}/evil.example/x`,
 			`/${NEWLINE}/evil.example/x`,
 			"//evil.example/x",
+			"/.//evil.example/x", // normalises to a path starting with "//"
 			`/${BACKSLASH}evil.example/x`,
 			`/${BACKSLASH}${BACKSLASH}evil.example`,
 			"https://evil.example/",
@@ -348,5 +349,140 @@ describe("storage metering", () => {
 		const other = await newUser();
 		await createArtifact(tiny, other.id, { files: [{ path: "b.txt", content: text(1000, "b") }] });
 		await createArtifact(withLimit("0"), user.id, { files: [{ path: "big.txt", content: text(5000, "c") }] });
+	});
+});
+
+describe("uploads to one artifact at the same time", () => {
+	const text = (n: number, ch: string) => ch.repeat(n);
+	const locks = (id: string) =>
+		env.DB.prepare(`SELECT COUNT(*) AS n FROM artifact_write_locks WHERE artifact_id = ?`).bind(id).first<{ n: number }>();
+
+	/** Every file a committed version refers to must still be in storage. */
+	async function expectNoMissingFiles(artifactId: string) {
+		const { results } = await env.DB.prepare(`SELECT DISTINCT sha256 FROM artifact_files WHERE artifact_id = ?`)
+			.bind(artifactId)
+			.all<{ sha256: string }>();
+		for (const { sha256 } of results) {
+			expect(await env.FILES.head(`a/${artifactId}/${sha256}`), `blob ${sha256} of ${artifactId}`).not.toBeNull();
+		}
+	}
+
+	it("refuses a second file change while one is in progress, and takes over a lock that expired", async () => {
+		const user = await newUser();
+		const art = await createArtifact(env, user.id, { files: [{ path: "a.txt", content: text(100, "a") }] });
+		const hold = (expiresAt: number) =>
+			env.DB.prepare(`INSERT OR REPLACE INTO artifact_write_locks (artifact_id, holder, expires_at) VALUES (?, 'someone-else', ?)`)
+				.bind(art.id, expiresAt)
+				.run();
+
+		await hold(Date.now() + 60_000);
+		await expect(updateArtifact(env, user.id, art.id, { files: [{ path: "b.txt", content: "b" }] })).rejects.toMatchObject({
+			status: 409,
+		});
+		await expect(editArtifactFile(env, user.id, art.id, "a.txt", [{ old_str: text(100, "a"), new_str: "x" }], {})).rejects.toMatchObject({
+			status: 409,
+		});
+		// Title-only changes don't touch files and aren't held up.
+		expect((await updateArtifact(env, user.id, art.id, { title: "Renamed" })).title).toBe("Renamed");
+		expect(await blobCount(art.id)).toBe(1);
+
+		await hold(Date.now() - 1);
+		const updated = await updateArtifact(env, user.id, art.id, { files: [{ path: "b.txt", content: "b" }] });
+		expect(updated.current_version).toBe(2);
+		// The lock is released after a success and after a failure.
+		expect((await locks(art.id))!.n).toBe(0);
+		await expect(updateArtifact(env, user.id, art.id, { delete_paths: ["nope.txt"] })).rejects.toThrow(/no such file/);
+		expect((await locks(art.id))!.n).toBe(0);
+	});
+
+	it("can't hold up an artifact that belongs to someone else", async () => {
+		const owner = await newUser();
+		const stranger = await newUser();
+		const art = await createArtifact(env, owner.id, { files: [{ path: "a.txt", content: "a" }] });
+		await expect(updateArtifact(env, stranger.id, art.id, { files: [{ path: "b.txt", content: "b" }] })).rejects.toMatchObject({
+			status: 404,
+		});
+		expect((await locks(art.id))!.n).toBe(0);
+	});
+
+	it("never leaves a committed version pointing at a deleted file", async () => {
+		const user = await newUser();
+		const art = await createArtifact(env, user.id, { files: [{ path: "a.txt", content: text(100, "a") }] });
+		// The same new bytes arrive twice at once; one of the requests is going to fail validation and clean up.
+		const shared = { path: "shared.txt", content: text(400, "s") };
+		const results = await Promise.allSettled([
+			updateArtifact(env, user.id, art.id, { files: [shared] }),
+			updateArtifact(env, user.id, art.id, { files: [shared], delete_paths: ["no-such-file.txt"] }),
+			updateArtifact(env, user.id, art.id, { files: [{ ...shared, path: "copy.txt" }] }),
+		]);
+		expect(results.filter((r) => r.status === "fulfilled").length).toBeGreaterThanOrEqual(1);
+		await expectNoMissingFiles(art.id);
+		expect((await locks(art.id))!.n).toBe(0);
+		const now = (await row(art.id))!;
+		// stored_bytes matches what the versions actually refer to.
+		await env.DB.prepare(STORED_BYTES_BACKFILL).run();
+		expect((await row(art.id))!.stored_bytes).toBe(now.stored_bytes);
+	});
+});
+
+describe("storage limit under parallel uploads", () => {
+	it("lets only as many through as fit, and removes the files of the rest", async () => {
+		const user = await newUser();
+		const tiny = withLimit("0.000002"); // about 2 KB
+		const before = (await env.FILES.list({ prefix: "a/" })).objects.length;
+		// Each fits on its own; together they don't. All of them read the account's usage before any commits.
+		const results = await Promise.allSettled(
+			["p", "q", "r", "s"].map((ch) => createArtifact(tiny, user.id, { files: [{ path: "f.txt", content: ch.repeat(1200) }] })),
+		);
+		const done = results.filter((r) => r.status === "fulfilled");
+		expect(done.length).toBe(1);
+		for (const r of results) if (r.status === "rejected") expect(r.reason).toMatchObject({ status: 413 });
+
+		const used = await env.DB.prepare(`SELECT COALESCE(SUM(stored_bytes), 0) AS n, COUNT(*) AS c FROM artifacts WHERE user_id = ?`)
+			.bind(user.id)
+			.first<{ n: number; c: number }>();
+		expect(used).toEqual({ n: 1200, c: 1 });
+		expect((await env.FILES.list({ prefix: "a/" })).objects.length).toBe(before + 1);
+		// The guard table is only ever used inside a transaction.
+		expect((await env.DB.prepare(`SELECT COUNT(*) AS n FROM storage_guard`).first<{ n: number }>())!.n).toBe(0);
+	});
+
+	it("applies to new versions of an existing artifact too", async () => {
+		const user = await newUser();
+		const tiny = withLimit("0.000002");
+		const art = await createArtifact(tiny, user.id, { files: [{ path: "a.txt", content: "a".repeat(800) }] });
+		const other = await createArtifact(tiny, user.id, { files: [{ path: "a.txt", content: "b".repeat(100) }] });
+		const results = await Promise.allSettled([
+			updateArtifact(tiny, user.id, art.id, { files: [{ path: "x.txt", content: "x".repeat(900) }] }),
+			updateArtifact(tiny, user.id, other.id, { files: [{ path: "y.txt", content: "y".repeat(900) }] }),
+		]);
+		expect(results.filter((r) => r.status === "fulfilled").length).toBe(1);
+		const used = await env.DB.prepare(`SELECT COALESCE(SUM(stored_bytes), 0) AS n FROM artifacts WHERE user_id = ?`)
+			.bind(user.id)
+			.first<{ n: number }>();
+		expect(used!.n).toBe(1800);
+		expect((await blobCount(art.id)) + (await blobCount(other.id))).toBe(3);
+	});
+});
+
+describe("links unlocked before this version was deployed", () => {
+	it("are revoked by the migration, since they can't be tied to the share's expiry", async () => {
+		const user = await newUser();
+		const PASSWORD = "open sesame 42";
+		const art = await createArtifact(env, user.id, {
+			files: [{ path: "index.html", content: "secret" }],
+			visibility: "password",
+			password: PASSWORD,
+		});
+		// What the previous version issued after a correct password: no `p` marker.
+		const legacy = await signToken(env.SESSION_SECRET, { a: art.id, v: 0, s: art.share_epoch, e: Date.now() + 60 * 60 * 1000 });
+		expect((await content(`/t/${legacy}/`)).status).toBe(200);
+
+		await env.DB.prepare(REVOKE_PASSWORD_LINKS).run();
+		expect((await content(`/t/${legacy}/`)).status).toBe(410);
+		// The share link itself is untouched: the password still opens it.
+		const again = await content(`/${art.slug}/`, { method: "POST", body: new URLSearchParams({ password: PASSWORD }) });
+		expect(again.status).toBe(303);
+		expect((await content(new URL(again.headers.get("location")!).pathname)).status).toBe(200);
 	});
 });

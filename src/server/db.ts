@@ -17,6 +17,12 @@ export const STORED_BYTES_BACKFILL = `UPDATE artifacts SET stored_bytes = (
 	)
 )`;
 
+/**
+ * Ends every link a visitor has already unlocked with a password. Links issued before this migration don't
+ * carry the marker that ties them to the share's expiry, so they are revoked once; visitors enter the password again.
+ */
+export const REVOKE_PASSWORD_LINKS = `UPDATE artifacts SET share_epoch = share_epoch + 1 WHERE visibility = 'password'`;
+
 const MIGRATIONS: string[][] = [
 	[
 		`CREATE TABLE IF NOT EXISTS users (
@@ -138,6 +144,16 @@ const MIGRATIONS: string[][] = [
 		`CREATE INDEX IF NOT EXISTS artifact_files_blob ON artifact_files(artifact_id, sha256)`,
 		`ALTER TABLE artifacts ADD COLUMN stored_bytes INTEGER NOT NULL DEFAULT 0`,
 		STORED_BYTES_BACKFILL,
+		// Always empty: an insert here is how a version's transaction checks the account's storage limit
+		// (writeVersion in artifacts.ts). The CHECK aborts the batch when the version would not fit.
+		`CREATE TABLE IF NOT EXISTS storage_guard (within_limit INTEGER NOT NULL CHECK (within_limit = 1))`,
+		// One file-changing update per artifact at a time (withWriteLock in artifacts.ts).
+		`CREATE TABLE IF NOT EXISTS artifact_write_locks (
+			artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
+			holder TEXT NOT NULL,
+			expires_at INTEGER NOT NULL
+		)`,
+		REVOKE_PASSWORD_LINKS,
 	],
 ];
 
