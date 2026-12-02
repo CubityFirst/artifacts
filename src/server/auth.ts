@@ -27,19 +27,52 @@ export interface Session {
 
 export type AppEnv = { Bindings: Env; Variables: { session: Session | null } };
 
-const SESSION_COOKIE = "art_session";
-const FLOW_COOKIE = "art_auth_flow";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const FLOW_TTL_MS = 10 * 60 * 1000;
 
 const isSecure = (env: Env) => env.APP_ORIGIN.startsWith("https://");
 
+/**
+ * Cookie names carry the `__Host-` prefix over https. Browsers only accept such a cookie from this exact host
+ * (Secure, Path=/, no Domain), so a page on a sibling subdomain, such as the content origin, cannot plant one
+ * that this host would then read. Plain http (local dev) can't use the prefix.
+ */
+const LEGACY_SESSION_COOKIE = "art_session";
+export const sessionCookieName = (env: Env) => (isSecure(env) ? "__Host-art_session" : LEGACY_SESSION_COOKIE);
+const flowCookieName = (env: Env) => (isSecure(env) ? "__Host-art_auth_flow" : "art_auth_flow");
+
 export const isAdmin = (user: User) => user.roles.includes("admin");
 
-function safeReturnTo(value: string | undefined | null): string {
-	if (!value || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) return "/";
-	return value;
+/** True for ASCII control characters and the backslash, none of which belong in a local path. */
+const isUnsafePathChar = (ch: string) => {
+	const code = ch.charCodeAt(0);
+	return code < 0x20 || code === 0x7f || code === 0x5c;
+};
+
+/**
+ * Where to send the browser after sign-in: a path on this origin, or "/". Browsers drop tabs and newlines from
+ * URLs, so "/" + TAB + "/evil.example" would be read as "//evil.example", another site. Reject such characters,
+ * then resolve the value the way a browser would and require this origin.
+ */
+export function safeReturnTo(env: Env, value: string | undefined | null): string {
+	if (!value || !value.startsWith("/") || [...value].some(isUnsafePathChar)) return "/";
+	try {
+		const url = new URL(value, env.APP_ORIGIN);
+		if (url.origin !== env.APP_ORIGIN) return "/";
+		return url.pathname + url.search + url.hash;
+	} catch {
+		return "/";
+	}
 }
+
+/** Cookie-authenticated requests that change something must come from the dashboard itself. */
+export const sameOrigin: MiddlewareHandler<AppEnv> = async (c, next) => {
+	if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+		const origin = c.req.header("origin");
+		if (origin !== c.env.APP_ORIGIN) return c.json({ error: "Cross-origin request rejected" }, 403);
+	}
+	await next();
+};
 
 /** Loads the session (if any) for every dashboard request. */
 export const sessionMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
@@ -48,7 +81,7 @@ export const sessionMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
 };
 
 async function loadSession(c: Context<AppEnv>): Promise<Session | null> {
-	const raw = getCookie(c, SESSION_COOKIE);
+	const raw = getCookie(c, sessionCookieName(c.env));
 	if (!raw) return null;
 	const idHash = await sha256Hex(raw);
 	const row = await c.env.DB.prepare(
@@ -79,6 +112,12 @@ function parseRoles(value: unknown): string[] {
 
 export const authRoutes = new Hono<AppEnv>();
 
+// Sign-out is a POST; without this a page on another origin of the same site could sign the visitor out.
+authRoutes.use("*", sameOrigin);
+
+/** Sign-in failures go back to the sign-in page as a short code, never as text taken from the request. */
+const authError = (code: string) => `/?auth_error=${code}`;
+
 authRoutes.get("/login", async (c) => {
 	const config = await getOidcConfig(c.env);
 	const flowId = randomId(32);
@@ -88,13 +127,13 @@ authRoutes.get("/login", async (c) => {
 	await c.env.DB.prepare(
 		`INSERT INTO auth_flows (id, state, nonce, code_verifier, return_to, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 	)
-		.bind(flowId, state, nonce, codeVerifier, safeReturnTo(c.req.query("return_to")), Date.now())
+		.bind(flowId, state, nonce, codeVerifier, safeReturnTo(c.env, c.req.query("return_to")), Date.now())
 		.run();
-	setCookie(c, FLOW_COOKIE, flowId, {
+	setCookie(c, flowCookieName(c.env), flowId, {
 		httpOnly: true,
 		secure: isSecure(c.env),
 		sameSite: "Lax",
-		path: "/auth",
+		path: "/",
 		maxAge: FLOW_TTL_MS / 1000,
 	});
 	const url = client.buildAuthorizationUrl(config, {
@@ -109,20 +148,21 @@ authRoutes.get("/login", async (c) => {
 });
 
 authRoutes.get("/callback", async (c) => {
-	const flowId = getCookie(c, FLOW_COOKIE);
-	deleteCookie(c, FLOW_COOKIE, { path: "/auth", secure: isSecure(c.env) });
+	const flowId = getCookie(c, flowCookieName(c.env));
+	deleteCookie(c, flowCookieName(c.env), { path: "/", secure: isSecure(c.env) });
 	const providerError = c.req.query("error");
 	if (providerError) {
-		return c.redirect(`/?auth_error=${encodeURIComponent(c.req.query("error_description") || providerError)}`);
+		// Only the provider's error code, and only if it looks like one; the sign-in page words the message.
+		return c.redirect(authError(/^[a-z_]{1,40}$/.test(providerError) ? providerError : "failed"));
 	}
-	if (!flowId) return c.redirect(`/?auth_error=${encodeURIComponent("Sign-in session expired; try again.")}`);
+	if (!flowId) return c.redirect(authError("flow_expired"));
 
 	// Single use: fetch and delete the flow before doing anything with it.
 	const flow = await c.env.DB.prepare(`DELETE FROM auth_flows WHERE id = ? RETURNING *`)
 		.bind(flowId)
 		.first<{ state: string; nonce: string; code_verifier: string; return_to: string; created_at: number }>();
 	if (!flow || Date.now() - flow.created_at > FLOW_TTL_MS) {
-		return c.redirect(`/?auth_error=${encodeURIComponent("Sign-in session expired; try again.")}`);
+		return c.redirect(authError("flow_expired"));
 	}
 
 	const config = await getOidcConfig(c.env);
@@ -140,10 +180,10 @@ authRoutes.get("/callback", async (c) => {
 		});
 	} catch (err) {
 		console.error("OIDC callback failed:", err instanceof Error ? `${err.name}: ${err.message}` : String(err));
-		return c.redirect(`/?auth_error=${encodeURIComponent("Sign-in could not be verified.")}`);
+		return c.redirect(authError("not_verified"));
 	}
 	const claims = tokens.claims() as IdentityClaims | undefined;
-	if (!claims?.sub) return c.redirect(`/?auth_error=${encodeURIComponent("The identity provider returned no subject.")}`);
+	if (!claims?.sub) return c.redirect(authError("not_verified"));
 
 	const user = await upsertUser(c.env, claims);
 	const sessionToken = randomId(43);
@@ -154,15 +194,21 @@ authRoutes.get("/callback", async (c) => {
 		.bind(await sha256Hex(sessionToken), user.id, tokens.id_token ?? null, JSON.stringify(claims), now, now + SESSION_TTL_MS)
 		.run();
 	console.log(`OIDC sign-in verified for sub=${claims.sub} (roles: ${(claims.roles ?? []).join(",") || "none"})`);
-	setCookie(c, SESSION_COOKIE, sessionToken, {
+	setCookie(c, sessionCookieName(c.env), sessionToken, {
 		httpOnly: true,
 		secure: isSecure(c.env),
 		sameSite: "Lax",
 		path: "/",
 		maxAge: SESSION_TTL_MS / 1000,
 	});
-	return c.redirect(safeReturnTo(flow.return_to));
+	clearLegacySessionCookie(c);
+	return c.redirect(safeReturnTo(c.env, flow.return_to));
 });
+
+/** Drops the pre-`__Host-` session cookie, which is no longer read, so it doesn't linger in the browser. */
+function clearLegacySessionCookie(c: Context<AppEnv>) {
+	if (sessionCookieName(c.env) !== LEGACY_SESSION_COOKIE) deleteCookie(c, LEGACY_SESSION_COOKIE, { path: "/", secure: true });
+}
 
 /** Users are keyed on the provider's stable `sub`, never on email. */
 async function upsertUser(env: Env, claims: IdentityClaims): Promise<User> {
@@ -210,6 +256,7 @@ authRoutes.post("/logout", async (c) => {
 			}).href;
 		}
 	}
-	deleteCookie(c, SESSION_COOKIE, { path: "/", secure: isSecure(c.env) });
+	deleteCookie(c, sessionCookieName(c.env), { path: "/", secure: isSecure(c.env) });
+	clearLegacySessionCookie(c);
 	return c.json({ redirect });
 });

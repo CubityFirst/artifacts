@@ -20,20 +20,11 @@ import {
 	updateArtifact,
 	type Visibility,
 } from "./artifacts.ts";
-import { type AppEnv, isAdmin, type User } from "./auth.ts";
+import { type AppEnv, isAdmin, sameOrigin, type User } from "./auth.ts";
 import { recentFailures } from "./throttle.ts";
-import { createToken, listTokens, revokeToken } from "./tokens.ts";
+import { createToken, listTokens, revokeToken, tokenExpiry } from "./tokens.ts";
 
 export const api = new Hono<AppEnv & { Variables: { user: User } }>();
-
-/** Cookie-authenticated mutations must come from the dashboard itself. */
-const sameOrigin: MiddlewareHandler<AppEnv> = async (c, next) => {
-	if (c.req.method !== "GET" && c.req.method !== "HEAD") {
-		const origin = c.req.header("origin");
-		if (origin !== c.env.APP_ORIGIN) return c.json({ error: "Cross-origin request rejected" }, 403);
-	}
-	await next();
-};
 
 api.use("*", sameOrigin);
 api.use("*", async (c, next) => {
@@ -211,8 +202,8 @@ api.post("/trash/empty", async (c) => c.json(await purgeTrash(c.env, { userId: c
 api.get("/tokens", async (c) => c.json({ items: await listTokens(c.env, c.get("user").id) }));
 
 api.post("/tokens", async (c) => {
-	const { name } = await c.req.json<{ name?: string }>();
-	const { token, row } = await createToken(c.env, c.get("user").id, String(name ?? ""));
+	const { name, expires_in_days } = await c.req.json<{ name?: string; expires_in_days?: number | null }>();
+	const { token, row } = await createToken(c.env, c.get("user").id, String(name ?? ""), tokenExpiry(expires_in_days));
 	return c.json({ token, item: row }, 201);
 });
 
@@ -223,8 +214,17 @@ api.delete("/tokens/:id", async (c) => {
 
 // Admin (gated on the `roles` claim containing "admin") --------------------------
 
+/**
+ * Roles are copied from the identity provider at sign-in and not re-checked until the next one, so admin routes
+ * also need a recent sign-in. That bounds how long a removed admin role keeps working here.
+ */
+export const ADMIN_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+
 const requireAdmin: MiddlewareHandler<AppEnv & { Variables: { user: User } }> = async (c, next) => {
 	if (!isAdmin(c.get("user"))) return c.json({ error: "Admins only" }, 403);
+	if (Date.now() - c.get("session")!.createdAt > ADMIN_SESSION_MAX_AGE_MS) {
+		return c.json({ error: "Sign in again to use admin tools", code: "stale_session" }, 403);
+	}
 	await next();
 };
 

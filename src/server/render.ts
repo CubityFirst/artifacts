@@ -49,6 +49,13 @@ export function renderMarkdown(title: string, markdown: string, path: string, ra
 }
 
 const HLJS = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0";
+// Subresource integrity for the three files loaded from it, as published by cdnjs for 11.9.0. The browser
+// refuses a file that doesn't match, so a tampered CDN copy can't run inside the viewer. Update with the version.
+const HLJS_SRI = {
+	script: "sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==",
+	light: "sha512-0aPQyyeZrWj9sCA46UlmWgKOP0mUipLQ6OZXu8l4IcAmD2u31EPEy9VcIMvl7SoAaKe8bLXZhYoMaE/in+gcgA==",
+	dark: "sha512-rO+olRTkcf304DQBxSWxln8JXCzTHlKnIdnMUwYvQa9/Jd4cQaNkItIUj6Z4nvW1dqK0SKXLbn9h4KwZTNtAyw==",
+};
 
 /** Most cells the CSV table will render; bigger files use the code view. */
 const MAX_CELLS = 200_000;
@@ -126,9 +133,9 @@ pre{margin:0;padding:16px;overflow:auto;font:13px/1.6 ui-monospace,"SF Mono",Men
 pre code.hljs{background:none;padding:0}
 @media (max-width:600px){header .meta{display:none}pre{font-size:12px}}
 `;
-	const head = `<link rel="stylesheet" href="${HLJS}/styles/github.min.css" media="(prefers-color-scheme: light)">
-<link rel="stylesheet" href="${HLJS}/styles/github-dark.min.css" media="(prefers-color-scheme: dark)">
-<script src="${HLJS}/highlight.min.js" defer onload="hljs.highlightAll()"></script>`;
+	const head = `<link rel="stylesheet" href="${HLJS}/styles/github.min.css" integrity="${HLJS_SRI.light}" crossorigin="anonymous" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" href="${HLJS}/styles/github-dark.min.css" integrity="${HLJS_SRI.dark}" crossorigin="anonymous" media="(prefers-color-scheme: dark)">
+<script src="${HLJS}/highlight.min.js" integrity="${HLJS_SRI.script}" crossorigin="anonymous" defer onload="hljs.highlightAll()"></script>`;
 	return page(
 		title,
 		css,
@@ -178,6 +185,15 @@ img{background:repeating-conic-gradient(#8881 0 25%,transparent 0 50%) 50%/20px 
 	return page(title, css, body);
 }
 
+/** Headers for the pages this origin writes itself (messages and the password form). */
+const PAGE_HEADERS = {
+	"content-type": "text/html; charset=utf-8",
+	"cache-control": "no-store",
+	"x-robots-tag": "noindex",
+	"x-content-type-options": "nosniff",
+	"referrer-policy": "no-referrer",
+};
+
 const MESSAGE_ICONS: Record<number, string> = {
 	410: `<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>`,
 	404: `<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5M10 13l4 4M14 13l-4 4"/>`,
@@ -192,16 +208,13 @@ footer{font-size:12.5px;color:var(--muted);padding-top:24px}`;
 	const icon = MESSAGE_ICONS[status] ?? MESSAGE_ICONS[404];
 	const body = `<main><div class="icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icon}</svg></div>
 <h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></main><footer>Shared with Artifacts</footer>`;
-	return new Response(page(title, css, body), {
-		status,
-		headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex" },
-	});
+	return new Response(page(title, css, body), { status, headers: PAGE_HEADERS });
 }
 
 const LOCK_SVG = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
 
+/** The password form. It names nothing about the artifact: its title is only for people who get past it. */
 export function renderPasswordGate(
-	title: string,
 	action: string,
 	error?: string,
 	opts: { status?: number; headers?: Record<string, string> } = {},
@@ -220,18 +233,13 @@ button{font:inherit;font-weight:600;padding:11px 12px;border-radius:10px;border:
 .err{color:var(--err);font-weight:500}`;
 	const body = `<form method="post" action="${escapeHtml(action)}">
 <div class="lock">${LOCK_SVG}</div>
-<h1>${escapeHtml(title)}</h1><p>The owner protected this page with a password.</p>
+<h1>Password required</h1><p>The owner protected this page with a password.</p>
 <label for="pw">Password</label>
 <input id="pw" type="password" name="password" autocomplete="current-password" required autofocus${error ? ' aria-invalid="true" aria-describedby="err"' : ""}>
 ${error ? `<p class="err" id="err" role="alert">${escapeHtml(error)}</p>` : ""}
 <button type="submit">Open</button></form>`;
-	return new Response(page(title, css, body), {
+	return new Response(page("Password required", css, body), {
 		status: opts.status ?? (error ? 401 : 200),
-		headers: {
-			"content-type": "text/html; charset=utf-8",
-			"cache-control": "no-store",
-			"x-robots-tag": "noindex",
-			...opts.headers,
-		},
+		headers: { ...PAGE_HEADERS, ...opts.headers },
 	});
 }

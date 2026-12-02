@@ -44,6 +44,9 @@ export default defineConfig({
 				APP_ORIGIN: bindings.text(origins.app),
 				CONTENT_ORIGIN: bindings.text(origins.content),
 
+				// Storage each account may use, in GB, counting old versions and trash. "0" turns the limit off.
+				STORAGE_LIMIT_GB: bindings.text("10"),
+
 				// OpenID Connect: "Sign in with cubityfir.st".
 				OIDC_ISSUER: bindings.text("https://auth.cubityfir.st"),
 				// Server-side OIDC traffic goes over the service binding in production. In local

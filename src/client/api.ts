@@ -73,6 +73,8 @@ export interface Token {
 	prefix: string;
 	created_at: number;
 	last_used_at: number | null;
+	/** When the token stops working; null = never. */
+	expires_at: number | null;
 }
 
 export interface AdminUser {
@@ -145,7 +147,9 @@ export const api = {
 	bulkShare: (ids: string[], visibility: "private" | "link") =>
 		request<{ updated: number }>("POST", "/artifacts/bulk-sharing", { ids, visibility }),
 	tokens: () => request<{ items: Token[] }>("GET", "/tokens"),
-	createToken: (name: string) => request<{ token: string; item: Token }>("POST", "/tokens", { name }),
+	/** `expiresInDays`: null = never expires. */
+	createToken: (name: string, expiresInDays: number | null) =>
+		request<{ token: string; item: Token }>("POST", "/tokens", { name, expires_in_days: expiresInDays }),
 	revokeToken: (id: string) => request<{ revoked: boolean }>("DELETE", `/tokens/${id}`),
 	adminUsers: () => request<{ items: AdminUser[] }>("GET", "/admin/users"),
 	adminDeleteUser: (id: string) => request<{ deleted: string }>("DELETE", `/admin/users/${id}`),

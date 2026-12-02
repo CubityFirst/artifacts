@@ -106,8 +106,9 @@ function ok(data: unknown) {
 	return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
 }
 
+/** Only errors written for callers are passed on; anything unexpected is logged and reported without its details. */
 function fail(err: unknown) {
-	const message = err instanceof ArtifactError || err instanceof Error ? err.message : String(err);
+	const message = err instanceof ArtifactError ? err.message : "Something went wrong on the server. Try again.";
 	return { content: [{ type: "text" as const, text: `Error: ${message}` }], isError: true };
 }
 
@@ -152,7 +153,7 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 					.enum(VISIBILITY)
 					.optional()
 					.describe('Default "private" (owner only). "link": anyone with the URL. "password": URL + password.'),
-				password: z.string().optional().describe('Required for "password".'),
+				password: z.string().optional().describe(`Required for "password"; at least ${LIMITS.minPassword} characters.`),
 				model: z.string().optional().describe(MODEL_TEXT),
 			},
 			annotations: { destructiveHint: false, openWorldHint: true },
@@ -305,7 +306,10 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 			inputSchema: {
 				id: z.string(),
 				visibility: z.enum(VISIBILITY).optional().describe(VISIBILITY_TEXT),
-				password: z.string().optional().describe('Required when switching to "password".'),
+				password: z
+					.string()
+					.optional()
+					.describe(`Required when switching to "password"; at least ${LIMITS.minPassword} characters.`),
 				expires_at: z.string().nullable().optional().describe("ISO 8601 time when sharing stops; null = never."),
 				regenerate_link: z.boolean().optional().describe("New URL; the old one and unlocked links stop working."),
 			},

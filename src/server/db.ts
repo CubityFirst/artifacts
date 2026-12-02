@@ -3,6 +3,20 @@
  * previews and production all converge without a separate migration step.
  * Append new migrations to the end; never edit a shipped one.
  */
+
+/**
+ * Sets every artifact's stored_bytes from its files: the size of each distinct sha256, counted at its first
+ * (version, path) occurrence. Uses the artifact_files_blob index, so it stays linear in the number of files.
+ */
+export const STORED_BYTES_BACKFILL = `UPDATE artifacts SET stored_bytes = (
+	SELECT COALESCE(SUM(f.size), 0) FROM artifact_files f
+	WHERE f.artifact_id = artifacts.id AND NOT EXISTS (
+		SELECT 1 FROM artifact_files g
+		WHERE g.artifact_id = f.artifact_id AND g.sha256 = f.sha256
+		  AND (g.version < f.version OR (g.version = f.version AND g.path < f.path))
+	)
+)`;
+
 const MIGRATIONS: string[][] = [
 	[
 		`CREATE TABLE IF NOT EXISTS users (
@@ -116,6 +130,14 @@ const MIGRATIONS: string[][] = [
 	[
 		`ALTER TABLE artifacts ADD COLUMN deleted_at INTEGER`,
 		`CREATE INDEX IF NOT EXISTS artifacts_trash ON artifacts(deleted_at) WHERE deleted_at IS NOT NULL`,
+	],
+	// Access tokens can expire. Storage is metered per artifact for the per-account limit: stored_bytes counts
+	// each distinct file once across all of the artifact's versions, and new versions add to it (artifacts.ts).
+	[
+		`ALTER TABLE api_tokens ADD COLUMN expires_at INTEGER`,
+		`CREATE INDEX IF NOT EXISTS artifact_files_blob ON artifact_files(artifact_id, sha256)`,
+		`ALTER TABLE artifacts ADD COLUMN stored_bytes INTEGER NOT NULL DEFAULT 0`,
+		STORED_BYTES_BACKFILL,
 	],
 ];
 

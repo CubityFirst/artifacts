@@ -21,10 +21,25 @@ export function SettingsPage() {
 	);
 }
 
+/** How long a new token works, in days. A leaked token that expires is a smaller problem than one that doesn't. */
+const TOKEN_EXPIRY_OPTIONS = [
+	["30", "Expires in 30 days"],
+	["90", "Expires in 90 days"],
+	["365", "Expires in 1 year"],
+	["never", "Never expires"],
+] as const;
+
+function tokenExpiryLabel(t: Token): string {
+	if (t.expires_at === null) return "never expires";
+	if (t.expires_at <= Date.now()) return `expired ${formatDate(t.expires_at)}`;
+	return `expires ${formatDate(t.expires_at)}`;
+}
+
 function Tokens({ onCreated }: { onCreated: (token: string) => void }) {
 	const toast = useToast();
 	const [items, setItems] = useState<Token[] | null>(null);
 	const [name, setName] = useState("");
+	const [expiry, setExpiry] = useState("90");
 	const [created, setCreated] = useState<string | null>(null);
 	const [revoke, setRevoke] = useState<Token | null>(null);
 
@@ -50,7 +65,7 @@ function Tokens({ onCreated }: { onCreated: (token: string) => void }) {
 				onSubmit={async (e) => {
 					e.preventDefault();
 					try {
-						const res = await api.createToken(name || "Untitled token");
+						const res = await api.createToken(name || "Untitled token", expiry === "never" ? null : Number(expiry));
 						setCreated(res.token);
 						onCreated(res.token);
 						setName("");
@@ -68,6 +83,13 @@ function Tokens({ onCreated }: { onCreated: (token: string) => void }) {
 					aria-label="Token name"
 					maxLength={80}
 				/>
+				<select className="select" value={expiry} onChange={(e) => setExpiry(e.target.value)} aria-label="Token expiry">
+					{TOKEN_EXPIRY_OPTIONS.map(([value, label]) => (
+						<option key={value} value={value}>
+							{label}
+						</option>
+					))}
+				</select>
 				<button type="submit" className="btn btn-primary">
 					<Icon name="plus" size={16} /> Create token
 				</button>
@@ -104,7 +126,7 @@ function Tokens({ onCreated }: { onCreated: (token: string) => void }) {
 								<strong>{t.name}</strong>
 								<span className="muted">
 									<code>{t.prefix}…</code> · created {timeAgo(t.created_at)} ·{" "}
-									{t.last_used_at ? `last used ${timeAgo(t.last_used_at)}` : "never used"}
+									{t.last_used_at ? `last used ${timeAgo(t.last_used_at)}` : "never used"} · {tokenExpiryLabel(t)}
 								</span>
 							</div>
 							<button type="button" className="btn btn-sm btn-danger-ghost" onClick={() => setRevoke(t)}>
