@@ -44,17 +44,27 @@ export function AdminPage() {
 			{error ? (
 				<div className="empty" role="alert">
 					<h2>Couldn't load users</h2>
-					<p>{error === "Forbidden" ? "Your account doesn't have the admin role any more. Sign in again to refresh it." : error}</p>
-					<button
-						type="button"
-						className="btn"
-						onClick={() => {
-							setError(null);
-							void load();
-						}}
-					>
-						Try again
-					</button>
+					<p>
+						{error === "Forbidden"
+							? "Admin tools need the admin role and a sign-in from the last 12 hours. Sign in again to continue."
+							: error}
+					</p>
+					{error === "Forbidden" ? (
+						<a className="btn btn-primary" href="/auth/login?return_to=%2Fadmin">
+							Sign in again
+						</a>
+					) : (
+						<button
+							type="button"
+							className="btn"
+							onClick={() => {
+								setError(null);
+								void load();
+							}}
+						>
+							Try again
+						</button>
+					)}
 				</div>
 			) : null}
 			{users ? (

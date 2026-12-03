@@ -57,8 +57,13 @@ function Splash({ title, detail, retry }: { title?: string; detail?: string; ret
 	);
 }
 
-/** Provider error codes come back raw in ?auth_error; translate the common ones. */
+/**
+ * ?auth_error carries a short code: the provider's, or one of ours. Only these messages are ever shown, so a
+ * crafted link can't put its own words on the sign-in page.
+ */
 const AUTH_ERRORS: Record<string, string> = {
+	flow_expired: "The sign-in took too long, or was started in another tab. Try again.",
+	not_verified: "The answer from cubityfir.st couldn't be verified. Try again.",
 	access_denied: "Sign-in was cancelled, or this account isn't allowed in.",
 	login_required: "Your cubityfir.st session ended. Sign in again.",
 	consent_required: "Sign-in needs your approval on cubityfir.st. Try again.",
@@ -78,7 +83,7 @@ function SignIn() {
 				<p>Publish pages, documents and media from any AI assistant, then browse, share and manage them in one place.</p>
 				{authError ? (
 					<p className="signin-error" role="alert">
-						<strong>Couldn't sign you in.</strong> {Object.hasOwn(AUTH_ERRORS, authError) ? AUTH_ERRORS[authError] : authError}
+						<strong>Couldn't sign you in.</strong> {Object.hasOwn(AUTH_ERRORS, authError) ? AUTH_ERRORS[authError] : "Something went wrong along the way. Try again."}
 					</p>
 				) : null}
 				<a className="btn btn-primary btn-lg" href={`/auth/login?return_to=${encodeURIComponent(returnTo)}`}>

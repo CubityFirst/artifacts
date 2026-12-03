@@ -15,6 +15,8 @@ export const LIMITS = {
 	maxFiles: 2000,
 	maxTitle: 200,
 	maxDescription: 2000,
+	minPassword: 8,
+	maxPassword: 200,
 };
 
 export type Visibility = "private" | "link" | "password";
@@ -33,6 +35,8 @@ export interface ArtifactRow {
 	expires_at: number | null;
 	current_version: number;
 	size_bytes: number;
+	/** Bytes this artifact holds in storage: each distinct file once, across all of its versions. */
+	stored_bytes: number;
 	file_count: number;
 	source: string;
 	model: string;
@@ -183,41 +187,87 @@ interface StoredFile {
 	sha256: string;
 }
 
-async function loadBytes(input: FileInput): Promise<Uint8Array<ArrayBuffer>> {
-	if (input.bytes !== undefined) return input.bytes;
-	if (input.url !== undefined) {
-		let url: URL;
+const MAX_REDIRECTS = 5;
+const PRIVATE_SUFFIXES = [".local", ".localhost", ".internal", ".lan", ".home.arpa"];
+
+/**
+ * Checks a URL the server is asked to fetch a file from (`files[].url`). Only public-looking http(s) hosts on
+ * the default port pass: no IP addresses, single-label or private names, credentials, or this service's own hosts.
+ * Redirects are followed by hand so every hop gets the same check.
+ */
+export function assertFetchableUrl(env: Env, raw: string, label: string): URL {
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		throw new ArtifactError(`${label}: invalid url`);
+	}
+	if (url.protocol !== "https:" && url.protocol !== "http:") {
+		throw new ArtifactError(`${label}: only http(s) URLs can be fetched`);
+	}
+	const host = url.hostname.toLowerCase().replace(/[.]$/, "");
+	const own = [env.APP_ORIGIN, env.CONTENT_ORIGIN, env.OIDC_ISSUER].map((origin) => new URL(origin).hostname);
+	const refused =
+		url.username !== "" ||
+		url.password !== "" ||
+		url.port !== "" ||
+		!host.includes(".") ||
+		// IP literals. URL parsing has already turned decimal, hex and octal IPv4 forms into dotted quads.
+		host.startsWith("[") ||
+		/^[0-9.]+$/.test(host) ||
+		PRIVATE_SUFFIXES.some((suffix) => host.endsWith(suffix)) ||
+		own.includes(host);
+	if (refused) {
+		throw new ArtifactError(`${label}: that URL can't be fetched. Use a public http(s) address on the default port.`);
+	}
+	return url;
+}
+
+async function fetchBytes(env: Env, input: FileInput & { url: string }): Promise<Uint8Array<ArrayBuffer>> {
+	let url = assertFetchableUrl(env, input.url, input.path);
+	let res: Response;
+	for (let hop = 0; ; hop++) {
 		try {
-			url = new URL(input.url);
+			res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(30_000) });
 		} catch {
-			throw new ArtifactError(`${input.path}: invalid url`);
+			throw new ArtifactError(`${input.path}: couldn't fetch from ${url.host}`);
 		}
-		if (url.protocol !== "https:" && url.protocol !== "http:") {
-			throw new ArtifactError(`${input.path}: only http(s) URLs can be fetched`);
-		}
-		const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(30_000) });
-		if (!res.ok || !res.body) throw new ArtifactError(`${input.path}: fetching ${url.host} returned HTTP ${res.status}`);
-		const declared = Number(res.headers.get("content-length") ?? 0);
-		if (declared > LIMITS.maxFileBytes) throw new ArtifactError(`${input.path}: file exceeds ${mb(LIMITS.maxFileBytes)}`, 413);
-		const chunks: Uint8Array[] = [];
-		let total = 0;
+		if (res.status < 300 || res.status >= 400) break;
+		const location = res.headers.get("location");
+		if (!location || hop >= MAX_REDIRECTS) throw new ArtifactError(`${input.path}: ${url.host} redirected too many times`);
+		url = assertFetchableUrl(env, new URL(location, url).href, input.path);
+	}
+	if (!res.ok || !res.body) throw new ArtifactError(`${input.path}: fetching ${url.host} returned HTTP ${res.status}`);
+	const declared = Number(res.headers.get("content-length") ?? 0);
+	if (declared > LIMITS.maxFileBytes) throw new ArtifactError(`${input.path}: file exceeds ${mb(LIMITS.maxFileBytes)}`, 413);
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
 		for await (const chunk of res.body) {
 			total += chunk.byteLength;
 			if (total > LIMITS.maxFileBytes) throw new ArtifactError(`${input.path}: file exceeds ${mb(LIMITS.maxFileBytes)}`, 413);
 			chunks.push(chunk);
 		}
-		const out = new Uint8Array(total);
-		let at = 0;
-		for (const c of chunks) {
-			out.set(c, at);
-			at += c.byteLength;
-		}
-		if (!input.content_type) {
-			const ct = res.headers.get("content-type");
-			if (ct && contentTypeFor(input.path) === "application/octet-stream") input.content_type = ct;
-		}
-		return out;
+	} catch (err) {
+		if (err instanceof ArtifactError) throw err;
+		throw new ArtifactError(`${input.path}: the download from ${url.host} was cut off`);
 	}
+	const out = new Uint8Array(total);
+	let at = 0;
+	for (const c of chunks) {
+		out.set(c, at);
+		at += c.byteLength;
+	}
+	if (!input.content_type) {
+		const ct = res.headers.get("content-type");
+		if (ct && contentTypeFor(input.path) === "application/octet-stream") input.content_type = ct;
+	}
+	return out;
+}
+
+async function loadBytes(env: Env, input: FileInput): Promise<Uint8Array<ArrayBuffer>> {
+	if (input.bytes !== undefined) return input.bytes;
+	if (input.url !== undefined) return fetchBytes(env, input as FileInput & { url: string });
 	if (input.content === undefined) throw new ArtifactError(`${input.path}: provide content or url`);
 	if (input.encoding === "base64") {
 		try {
@@ -230,21 +280,147 @@ async function loadBytes(input: FileInput): Promise<Uint8Array<ArrayBuffer>> {
 	return new TextEncoder().encode(input.content) as Uint8Array<ArrayBuffer>;
 }
 
-async function storeFiles(env: Env, artifactId: string, inputs: FileInput[]): Promise<StoredFile[]> {
+/** Per-account storage limit in bytes (STORAGE_LIMIT_GB); unset or 0 means no limit. */
+function storageLimit(env: Env): number {
+	const gb = Number(env.STORAGE_LIMIT_GB);
+	return Number.isFinite(gb) && gb > 0 ? gb * 1024 ** 3 : Number.POSITIVE_INFINITY;
+}
+
+/** Bytes this account may still add. Counts every artifact's stored_bytes, old versions and trash included. */
+async function storageBudget(env: Env, userId: string): Promise<number> {
+	const limit = storageLimit(env);
+	if (limit === Number.POSITIVE_INFINITY) return limit;
+	const row = await env.DB.prepare(`SELECT COALESCE(SUM(stored_bytes), 0) AS n FROM artifacts WHERE user_id = ?`)
+		.bind(userId)
+		.first<{ n: number }>();
+	return Math.max(limit - (row?.n ?? 0), 0);
+}
+
+/** sha256 of every file some version of this artifact refers to. */
+async function knownBlobs(env: Env, artifactId: string): Promise<Set<string>> {
+	const { results } = await env.DB.prepare(`SELECT DISTINCT sha256 FROM artifact_files WHERE artifact_id = ?`)
+		.bind(artifactId)
+		.all<{ sha256: string }>();
+	return new Set(results.map((r) => r.sha256));
+}
+
+function quotaError(env: Env) {
+	return new ArtifactError(
+		`Storage limit reached: this account can hold ${env.STORAGE_LIMIT_GB} GB, counting old versions and trash. ` +
+			"Delete artifacts or empty the trash to make room.",
+		413,
+	);
+}
+
+const WRITE_LOCK_MS = 15 * 60 * 1000;
+
+/** Held while one request changes an artifact's files. */
+interface WriteLock {
+	/** Whether this request still holds the lock (it expires if the request outlives WRITE_LOCK_MS). */
+	held(): Promise<boolean>;
+}
+
+/**
+ * Runs `fn` as the only file-changing update of this artifact; a second one gets a 409 straight away.
+ *
+ * An upload writes its blobs before its version is committed and removes them again if that fails. Blob keys
+ * are the content's hash, so two uploads of the same new bytes share a key: without the lock, one that fails
+ * could delete the blob the other is about to commit. The lock is a row with an expiry, so a request that
+ * dies frees it. Check ownership before calling: otherwise anyone could hold up someone else's artifact.
+ */
+async function withWriteLock<T>(env: Env, artifactId: string, fn: (lock: WriteLock) => Promise<T>): Promise<T> {
+	const holder = randomId(16);
+	const now = Date.now();
+	const row = await env.DB.prepare(
+		`INSERT INTO artifact_write_locks (artifact_id, holder, expires_at) VALUES (?1, ?2, ?3)
+		 ON CONFLICT (artifact_id) DO UPDATE SET holder = ?2, expires_at = ?3 WHERE expires_at <= ?4
+		 RETURNING holder`,
+	)
+		.bind(artifactId, holder, now + WRITE_LOCK_MS, now)
+		.first<{ holder: string }>();
+	if (row?.holder !== holder) {
+		throw new ArtifactError("Another change to this artifact is in progress; try again in a moment", 409);
+	}
+	const lock: WriteLock = {
+		held: async () =>
+			!!(await env.DB.prepare(`SELECT 1 FROM artifact_write_locks WHERE artifact_id = ? AND holder = ? AND expires_at > ?`)
+				.bind(artifactId, holder, Date.now())
+				.first()),
+	};
+	try {
+		return await fn(lock);
+	} finally {
+		await env.DB.prepare(`DELETE FROM artifact_write_locks WHERE artifact_id = ? AND holder = ?`)
+			.bind(artifactId, holder)
+			.run()
+			.catch((err) => console.error(`Releasing the write lock on artifact ${artifactId} failed:`, err));
+	}
+}
+
+/**
+ * Deletes blobs written for a version that was never committed, skipping any a version refers to. Needs the
+ * artifact's write lock: while it is held, no other upload can be between writing a blob and committing it.
+ * If the lock has been lost, the blobs are left where they are rather than risk deleting one in use.
+ */
+async function discardBlobs(env: Env, artifactId: string, shas: string[], lock: WriteLock) {
+	if (!shas.length) return;
+	try {
+		if (!(await lock.held())) {
+			console.warn(`Lost the write lock on artifact ${artifactId}; leaving ${shas.length} uncommitted file(s) in storage`);
+			return;
+		}
+		const referenced = await knownBlobs(env, artifactId);
+		const keys = shas.filter((sha) => !referenced.has(sha)).map((sha) => blobKey(artifactId, sha));
+		for (let i = 0; i < keys.length; i += 1000) await env.FILES.delete(keys.slice(i, i + 1000));
+	} catch (err) {
+		console.error(`Cleaning up uncommitted files of artifact ${artifactId} failed:`, err);
+	}
+}
+
+/**
+ * Writes the given files to R2. Blobs the artifact already has (`known`) are not written again and cost no
+ * quota. Every blob it does write is added to `created` as it goes, so the caller can remove them if the
+ * version is not committed, including when this throws part-way.
+ */
+async function storeFiles(
+	env: Env,
+	artifactId: string,
+	inputs: FileInput[],
+	known: Set<string>,
+	budget: number,
+	created: string[] = [],
+): Promise<{ files: StoredFile[]; newBytes: number }> {
 	const seen = new Set<string>();
-	const out: StoredFile[] = [];
+	const files: StoredFile[] = [];
+	let newBytes = 0;
 	for (const input of inputs) {
 		const path = normalizePath(input.path);
 		if (seen.has(path)) throw new ArtifactError(`Duplicate path "${path}"`);
 		seen.add(path);
-		const bytes = await loadBytes({ ...input, path });
+		const loaded = { ...input, path };
+		const bytes = await loadBytes(env, loaded);
 		if (bytes.byteLength > LIMITS.maxFileBytes) throw new ArtifactError(`${path}: file exceeds ${mb(LIMITS.maxFileBytes)}`, 413);
 		const sha256 = await sha256Hex(bytes);
-		const content_type = input.content_type?.trim() || contentTypeFor(path);
-		await env.FILES.put(blobKey(artifactId, sha256), bytes, { httpMetadata: { contentType: content_type } });
-		out.push({ path, content_type, size: bytes.byteLength, sha256 });
+		const content_type = loaded.content_type?.trim() || contentTypeFor(path);
+		if (!known.has(sha256)) {
+			// An early answer; the limit is enforced for real when the version is committed (writeVersion).
+			if (newBytes + bytes.byteLength > budget) throw quotaError(env);
+			await env.FILES.put(blobKey(artifactId, sha256), bytes, { httpMetadata: { contentType: content_type } });
+			known.add(sha256);
+			created.push(sha256);
+			newBytes += bytes.byteLength;
+		}
+		files.push({ path, content_type, size: bytes.byteLength, sha256 });
 	}
-	return out;
+	return { files, newBytes };
+}
+
+/** The password for a protected link: required, and long enough that guessing through the rate limit is hopeless. */
+function checkPassword(password: string | undefined): string {
+	if (!password) throw new ArtifactError("A password is required for password visibility");
+	if (password.length < LIMITS.minPassword) throw new ArtifactError(`Password must be at least ${LIMITS.minPassword} characters`);
+	if (password.length > LIMITS.maxPassword) throw new ArtifactError("Password is too long");
+	return password;
 }
 
 function checkTotals(files: StoredFile[]) {
@@ -279,9 +455,23 @@ async function writeVersion(
 	files: StoredFile[],
 	meta: { entry: string; kind: ArtifactKind; message: string; source: string; model: string; size: number; now: number },
 	around: { before?: D1PreparedStatement[]; after?: D1PreparedStatement[] },
+	/** Whose storage this version counts against, and how many bytes it adds. */
+	quota: { userId: string; newBytes: number },
 ) {
+	const limit = storageLimit(env);
+	const metered = quota.newBytes > 0 && limit !== Number.POSITIVE_INFINITY;
 	// D1 runs a batch as one transaction, so the version is all-or-nothing.
 	const statements = [
+		// The storage limit is checked here, inside the transaction, so parallel uploads can't each pass on a stale
+		// reading of the account's usage. storage_guard's CHECK fails the whole batch if this version doesn't fit.
+		...(metered
+			? [
+					env.DB.prepare(
+						`INSERT INTO storage_guard (within_limit)
+						 SELECT (SELECT COALESCE(SUM(stored_bytes), 0) FROM artifacts WHERE user_id = ?) + ? <= ?`,
+					).bind(quota.userId, quota.newBytes, limit),
+				]
+			: []),
 		...(around.before ?? []),
 		env.DB.prepare(
 			`INSERT INTO artifact_versions (artifact_id, version, entry, kind, message, source, model, size_bytes, file_count, created_at)
@@ -293,10 +483,12 @@ async function writeVersion(
 			).bind(artifactId, version, f.path, f.content_type, f.size, f.sha256),
 		),
 		...(around.after ?? []),
+		...(metered ? [env.DB.prepare(`DELETE FROM storage_guard`)] : []),
 	];
 	try {
 		await env.DB.batch(statements);
 	} catch (err) {
+		if (String(err).includes("CHECK constraint failed")) throw quotaError(env);
 		if (String(err).includes("UNIQUE") || String(err).includes("PRIMARY KEY")) {
 			throw new ArtifactError("The artifact was changed concurrently; fetch it again and retry", 409);
 		}
@@ -318,25 +510,43 @@ export interface CreateInput {
 
 export async function createArtifact(env: Env, userId: string, input: CreateInput): Promise<ArtifactRow> {
 	const id = randomId(12);
-	const files = await storeFiles(env, id, input.files);
-	const size = checkTotals(files);
-	const entry = resolveEntry(files, input.entry);
-	const kind = kindFor(entry.path, entry.content_type);
 	const visibility = input.visibility ?? "private";
-	if (visibility === "password" && !input.password) throw new ArtifactError("A password is required for password visibility");
-	const passwordHash = visibility === "password" ? await hashPassword(input.password!) : null;
-	const now = Date.now();
-	const source = (input.source ?? "").slice(0, 100);
-	const model = (input.model ?? "").slice(0, 100);
-	const title = cleanTitle(input.title, entry.path);
-	const description = (input.description ?? "").slice(0, LIMITS.maxDescription);
-
-	const insert = env.DB.prepare(
-		`INSERT INTO artifacts (id, user_id, slug, title, description, kind, entry, visibility, password_hash, current_version,
-		   size_bytes, file_count, source, model, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
-	).bind(id, userId, randomId(12), title, description, kind, entry.path, visibility, passwordHash, size, files.length, source, model, now, now);
+	const password = visibility === "password" ? checkPassword(input.password) : null;
+	const budget = await storageBudget(env, userId);
 	try {
+		const { files, newBytes } = await storeFiles(env, id, input.files, new Set(), budget);
+		const size = checkTotals(files);
+		const entry = resolveEntry(files, input.entry);
+		const kind = kindFor(entry.path, entry.content_type);
+		const passwordHash = password === null ? null : await hashPassword(password);
+		const now = Date.now();
+		const source = (input.source ?? "").slice(0, 100);
+		const model = (input.model ?? "").slice(0, 100);
+		const title = cleanTitle(input.title, entry.path);
+		const description = (input.description ?? "").slice(0, LIMITS.maxDescription);
+
+		const insert = env.DB.prepare(
+			`INSERT INTO artifacts (id, user_id, slug, title, description, kind, entry, visibility, password_hash, current_version,
+			   size_bytes, stored_bytes, file_count, source, model, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+		).bind(
+			id,
+			userId,
+			randomId(12),
+			title,
+			description,
+			kind,
+			entry.path,
+			visibility,
+			passwordHash,
+			size,
+			newBytes,
+			files.length,
+			source,
+			model,
+			now,
+			now,
+		);
 		// The artifact row goes first in the same transaction so the versions' foreign keys resolve.
 		await writeVersion(
 			env,
@@ -345,9 +555,11 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 			files,
 			{ entry: entry.path, kind, message: input.message ?? "Created", source, model, size, now },
 			{ before: [insert] },
+			{ userId, newBytes },
 		);
 	} catch (err) {
-		await deletePrefix(env, `a/${id}/`);
+		// Nothing was committed under this new id, so everything stored for it can go.
+		await deletePrefix(env, `a/${id}/`).catch((cleanupErr) => console.error(`Cleaning up failed artifact ${id}:`, cleanupErr));
 		throw err;
 	}
 	return (await env.DB.prepare(`SELECT * FROM artifacts WHERE id = ?`).bind(id).first<ArtifactRow>())!;
@@ -384,18 +596,30 @@ export async function updateArtifact(env: Env, userId: string, id: string, input
 		return getOwnedArtifact(env, userId, id);
 	}
 
-	const stored = await storeFiles(env, id, input.files ?? []);
-	const merged = new Map<string, StoredFile>();
-	if (!input.replace_all) {
-		for (const f of await listFiles(env, id, art.current_version)) merged.set(f.path, f);
-	}
-	for (const p of input.delete_paths ?? []) {
-		const path = normalizePath(p);
-		if (!merged.delete(path) && !input.replace_all) throw new ArtifactError(`Cannot delete "${path}": no such file`);
-	}
-	for (const f of stored) merged.set(f.path, f);
-	const files = [...merged.values()];
-	return commitVersion(env, art, files, input);
+	return withWriteLock(env, id, async (lock) => {
+		// Read it again now that no other upload can commit a version underneath this one.
+		const current = await getOwnedArtifact(env, userId, id);
+		const created: string[] = [];
+		try {
+			const uploads = input.files ?? [];
+			const stored = uploads.length
+				? await storeFiles(env, id, uploads, await knownBlobs(env, id), await storageBudget(env, userId), created)
+				: { files: [], newBytes: 0 };
+			const merged = new Map<string, StoredFile>();
+			if (!input.replace_all) {
+				for (const f of await listFiles(env, id, current.current_version)) merged.set(f.path, f);
+			}
+			for (const p of input.delete_paths ?? []) {
+				const path = normalizePath(p);
+				if (!merged.delete(path) && !input.replace_all) throw new ArtifactError(`Cannot delete "${path}": no such file`);
+			}
+			for (const f of stored.files) merged.set(f.path, f);
+			return await commitVersion(env, current, [...merged.values()], input, stored.newBytes);
+		} catch (err) {
+			await discardBlobs(env, id, created, lock);
+			throw err;
+		}
+	});
 }
 
 async function commitVersion(
@@ -403,6 +627,8 @@ async function commitVersion(
 	art: ArtifactRow,
 	files: StoredFile[],
 	input: { entry?: string; title?: string; description?: string; message?: string; source?: string; model?: string },
+	/** Bytes of files this version adds that the artifact did not hold before. */
+	newBytes = 0,
 ): Promise<ArtifactRow> {
 	const size = checkTotals(files);
 	const entry = resolveEntry(files, input.entry, art.entry);
@@ -422,12 +648,13 @@ async function commitVersion(
 		{
 			after: [
 				env.DB.prepare(
-			`UPDATE artifacts SET current_version = ?, entry = ?, kind = ?, size_bytes = ?, file_count = ?, title = ?,
-			   description = ?, source = ?, model = ?, updated_at = ?
-			 WHERE id = ? AND current_version = ?`,
-		).bind(version, entry.path, kind, size, files.length, title, description, source, model, now, art.id, art.current_version),
+					`UPDATE artifacts SET current_version = ?, entry = ?, kind = ?, size_bytes = ?, stored_bytes = stored_bytes + ?,
+					   file_count = ?, title = ?, description = ?, source = ?, model = ?, updated_at = ?
+					 WHERE id = ? AND current_version = ?`,
+				).bind(version, entry.path, kind, size, newBytes, files.length, title, description, source, model, now, art.id, art.current_version),
 			],
 		},
+		{ userId: art.user_id, newBytes },
 	);
 	return (await env.DB.prepare(`SELECT * FROM artifacts WHERE id = ?`).bind(art.id).first<ArtifactRow>())!;
 }
@@ -446,27 +673,44 @@ export async function editArtifactFile(
 	edits: TextEdit[],
 	meta: { message?: string; source?: string; model?: string },
 ): Promise<ArtifactRow> {
-	const art = await getOwnedArtifact(env, userId, id);
+	await getOwnedArtifact(env, userId, id);
 	const target = normalizePath(path);
-	const files = await listFiles(env, id, art.current_version);
-	const file = files.find((f) => f.path === target);
-	if (!file) throw new ArtifactError(`No file "${target}" in artifact ${id}`, 404);
-	if (!isTextType(file.content_type)) throw new ArtifactError(`"${target}" is not a text file`);
-	const obj = await env.FILES.get(blobKey(id, file.sha256));
-	if (!obj) throw new ArtifactError(`File body for "${target}" is missing`, 404);
-	let text = await obj.text();
-	edits.forEach((edit, i) => {
-		if (!edit.old_str) throw new ArtifactError(`Edit ${i + 1}: old_str must not be empty`);
-		const first = text.indexOf(edit.old_str);
-		if (first === -1) throw new ArtifactError(`Edit ${i + 1}: old_str not found in ${target}`);
-		if (text.indexOf(edit.old_str, first + 1) !== -1) {
-			throw new ArtifactError(`Edit ${i + 1}: old_str occurs more than once in ${target}; include more context`);
+	return withWriteLock(env, id, async (lock) => {
+		const art = await getOwnedArtifact(env, userId, id);
+		const files = await listFiles(env, id, art.current_version);
+		const file = files.find((f) => f.path === target);
+		if (!file) throw new ArtifactError(`No file "${target}" in artifact ${id}`, 404);
+		if (!isTextType(file.content_type)) throw new ArtifactError(`"${target}" is not a text file`);
+		const obj = await env.FILES.get(blobKey(id, file.sha256));
+		if (!obj) throw new ArtifactError(`File body for "${target}" is missing`, 404);
+		let text = await obj.text();
+		edits.forEach((edit, i) => {
+			if (!edit.old_str) throw new ArtifactError(`Edit ${i + 1}: old_str must not be empty`);
+			const first = text.indexOf(edit.old_str);
+			if (first === -1) throw new ArtifactError(`Edit ${i + 1}: old_str not found in ${target}`);
+			if (text.indexOf(edit.old_str, first + 1) !== -1) {
+				throw new ArtifactError(`Edit ${i + 1}: old_str occurs more than once in ${target}; include more context`);
+			}
+			text = text.slice(0, first) + edit.new_str + text.slice(first + edit.old_str.length);
+		});
+		const created: string[] = [];
+		try {
+			const stored = await storeFiles(
+				env,
+				id,
+				[{ path: target, content: text, content_type: file.content_type }],
+				await knownBlobs(env, id),
+				await storageBudget(env, userId),
+				created,
+			);
+			const next = files.map((f) => (f.path === target ? stored.files[0]! : f));
+			const note = { message: meta.message ?? `Edited ${target}`, source: meta.source, model: meta.model };
+			return await commitVersion(env, art, next, note, stored.newBytes);
+		} catch (err) {
+			await discardBlobs(env, id, created, lock);
+			throw err;
 		}
-		text = text.slice(0, first) + edit.new_str + text.slice(first + edit.old_str.length);
 	});
-	const [stored] = await storeFiles(env, id, [{ path: target, content: text, content_type: file.content_type }]);
-	const next = files.map((f) => (f.path === target ? stored : f));
-	return commitVersion(env, art, next, { message: meta.message ?? `Edited ${target}`, source: meta.source, model: meta.model });
 }
 
 /** Copies an old version's files and entry into a new current version. Nothing is deleted. */
@@ -505,8 +749,7 @@ export async function setSharing(env: Env, userId: string, id: string, input: Sh
 	let bumpEpoch = false;
 	if (visibility === "password") {
 		if (input.password) {
-			if (input.password.length > 200) throw new ArtifactError("Password is too long");
-			passwordHash = await hashPassword(input.password);
+			passwordHash = await hashPassword(checkPassword(input.password));
 			bumpEpoch = true;
 		} else if (!passwordHash) {
 			throw new ArtifactError("Set a password to use password visibility");
@@ -667,6 +910,8 @@ export interface ContentToken {
 	s: number;
 	/** expiry, ms since epoch */
 	e: number;
+	/** 1 when a visitor earned this link by entering the password; such links also end when the share expires */
+	p?: 1;
 }
 
 export function publicUrl(env: Env, art: Pick<ArtifactRow, "slug" | "visibility">): string | null {

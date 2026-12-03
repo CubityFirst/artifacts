@@ -1,6 +1,6 @@
 import { type ArtifactRow, type ContentToken, type FileRow, blobKey } from "./artifacts.ts";
 import { signToken, verifyPassword, verifyToken } from "./crypto.ts";
-import { isTextType, kindFor } from "./mime.ts";
+import { kindFor } from "./mime.ts";
 import { renderCode, renderMarkdown, renderMedia, renderMessage, renderPasswordGate } from "./render.ts";
 import { beginAttempt, recordFailure, recordSuccess } from "./throttle.ts";
 
@@ -38,6 +38,10 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 		const art = await env.DB.prepare(`SELECT * FROM artifacts WHERE id = ? AND deleted_at IS NULL`).bind(token.a).first<ArtifactRow>();
 		if (!art) return renderMessage("Nothing here", "This link may be mistyped, or the owner stopped sharing it.", 404);
 		if (art.share_epoch !== token.s) return renderMessage("Link expired", "Ask the owner for a new link.", 410);
+		// A link unlocked with the password ends when the share does, even if the owner set that expiry afterwards.
+		if (token.p && art.expires_at !== null && art.expires_at <= Date.now()) {
+			return renderMessage("This link has expired", "The owner set it to stop working. Ask them for a new link if you still need it.", 410);
+		}
 		return serveFile(request, env, art, token.v || art.current_version, rest(segments, 3), { privateCache: true });
 	}
 
@@ -59,7 +63,7 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 			const form = await request.formData().catch(() => null);
 			const password = form?.get("password");
 			if (typeof password !== "string" || !art.password_hash) {
-				return renderPasswordGate(art.title, action, "That password isn't right.");
+				return renderPasswordGate(action, "That password isn't right.");
 			}
 			// Throttle before hashing: a blocked guess costs one D1 query, not a PBKDF2 run.
 			const attempt = await beginAttempt(env, art.id, request.headers.get("cf-connecting-ip") ?? "unknown");
@@ -67,7 +71,6 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 				const seconds = Math.ceil(attempt.retryAfterMs / 1000);
 				const minutes = Math.ceil(seconds / 60);
 				return renderPasswordGate(
-					art.title,
 					action,
 					`Too many attempts. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`,
 					{ status: 429, headers: { "retry-after": String(seconds) } },
@@ -75,7 +78,7 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 			}
 			if (!(await verifyPassword(password, art.password_hash))) {
 				await recordFailure(env, attempt);
-				return renderPasswordGate(art.title, action, "That password isn't right.");
+				return renderPasswordGate(action, "That password isn't right.");
 			}
 			await recordSuccess(env, attempt);
 			const token = await signToken(env.SESSION_SECRET, {
@@ -83,10 +86,11 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 				v: 0,
 				s: art.share_epoch,
 				e: Math.min(Date.now() + 12 * 60 * 60 * 1000, art.expires_at ?? Number.POSITIVE_INFINITY),
+				p: 1,
 			} satisfies ContentToken);
 			return Response.redirect(`${url.origin}/t/${token}/`, 303);
 		}
-		return renderPasswordGate(art.title, action);
+		return renderPasswordGate(action);
 	}
 	if (request.method === "POST") return new Response("Method not allowed", { status: 405 });
 	return serveFile(request, env, art, art.current_version, rest(segments, 2), { privateCache: false });
@@ -190,9 +194,9 @@ async function serveFile(
 		const name = file.path.split("/").pop()!;
 		headers.set("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
 	}
-	if (isTextType(file.content_type) || file.content_type.startsWith("font/")) {
-		headers.set("access-control-allow-origin", "*");
-	}
+	// Dashboard thumbnails run in sandboxed frames with no origin of their own, so every fetch a page makes for
+	// its own files is cross-origin there. Nothing here is protected by cookies; the URL is the only credential.
+	headers.set("access-control-allow-origin", "*");
 	if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
 
 	const range = request.headers.get("range");

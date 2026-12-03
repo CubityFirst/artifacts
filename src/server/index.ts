@@ -25,14 +25,56 @@ app.onError((err, c) => {
 	return c.json({ error: "Something went wrong" }, 500);
 });
 
+const HSTS = { "strict-transport-security": "max-age=31536000" };
+
+/**
+ * Headers for every dashboard response. The dashboard must never be framed: a page on the content origin is
+ * same-site with it, so a framed dashboard would load signed in and could be click-jacked.
+ * The full policy is production-only because Vite's dev server needs inline scripts and a websocket.
+ */
+export function dashboardHeaders(env: Env): Record<string, string> {
+	const headers: Record<string, string> = {
+		"x-content-type-options": "nosniff",
+		"x-frame-options": "DENY",
+		"referrer-policy": "strict-origin-when-cross-origin",
+		"content-security-policy": "frame-ancestors 'none'",
+	};
+	if (!env.APP_ORIGIN.startsWith("https://")) return headers;
+	const content = new URL(env.CONTENT_ORIGIN).origin;
+	headers["content-security-policy"] = [
+		"default-src 'self'",
+		"script-src 'self'",
+		// React sets inline style attributes (thumbnail scaling, fades).
+		"style-src 'self' 'unsafe-inline'",
+		// Avatars come from the identity provider; thumbnails from the content origin.
+		`img-src 'self' data: https: ${content}`,
+		`media-src ${content}`,
+		`frame-src ${content}`,
+		"connect-src 'self'",
+		"object-src 'none'",
+		"base-uri 'none'",
+		"form-action 'self'",
+		"frame-ancestors 'none'",
+	].join("; ");
+	return { ...headers, ...HSTS };
+}
+
+function withHeaders(res: Response, extra: Record<string, string>): Response {
+	if (res.status === 101) return res;
+	const out = new Response(res.body, res);
+	for (const [name, value] of Object.entries(extra)) out.headers.set(name, value);
+	return out;
+}
+
 export default {
 	async fetch(request, env, ctx) {
 		await ensureSchema(env.DB);
 		const host = new URL(request.url).host;
 		if (host === new URL(env.CONTENT_ORIGIN).host && env.CONTENT_ORIGIN !== env.APP_ORIGIN) {
-			return handleContent(request, env);
+			const res = await handleContent(request, env);
+			return env.CONTENT_ORIGIN.startsWith("https://") ? withHeaders(res, HSTS) : res;
 		}
-		return app.fetch(request, env, ctx);
+		return withHeaders(await app.fetch(request, env, ctx), dashboardHeaders(env));
 	},
 
 	async scheduled(_controller, env, ctx) {

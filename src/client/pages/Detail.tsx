@@ -524,6 +524,7 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 							className="input"
 							value={password}
 							autoComplete="new-password"
+							minLength={8}
 							aria-describedby="share-password-hint"
 							placeholder={art.has_password ? "Unchanged" : undefined}
 							onChange={(e) => setPassword(e.target.value)}
@@ -540,7 +541,7 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 					</div>
 					<p className="hint" id="share-password-hint">
 						{art.has_password ? "Leave blank to keep the current password. " : ""}
-						Visitors enter it once; the page then stays open for them for 12 hours.
+						At least 8 characters. Visitors enter it once; the page then stays open for them for 12 hours.
 					</p>
 					{art.visibility === "password" && art.failed_password_attempts_24h > 0 ? (
 						<p className="hint" role="status">

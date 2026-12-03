@@ -17,6 +17,7 @@ import {
 	trashArtifact,
 	updateArtifact,
 } from "../src/server/artifacts.ts";
+import { sessionCookieName } from "../src/server/auth.ts";
 import { randomId, sha256Hex } from "../src/server/crypto.ts";
 import { ensureSchema } from "../src/server/db.ts";
 import worker from "../src/server/index.ts";
@@ -65,7 +66,7 @@ function dashboard(cookie: string, method: string, path: string, body?: unknown)
 		new Request(`${env.APP_ORIGIN}/api${path}`, {
 			method,
 			headers: {
-				cookie: `art_session=${cookie}`,
+				cookie: `${sessionCookieName(env)}=${cookie}`,
 				origin: env.APP_ORIGIN,
 				...(body !== undefined ? { "content-type": "application/json" } : {}),
 			},
@@ -145,9 +146,9 @@ describe("soft delete visibility", () => {
 	it("serves the not-found page for share links, password links and preview URLs", async () => {
 		const user = await newUser();
 		const link = await publish(user.id);
-		const pw = await publish(user.id, { visibility: "password", password: "hunter2" });
+		const pw = await publish(user.id, { visibility: "password", password: "hunter22" });
 		const preview = await previewUrl(env, link);
-		const pwUnlock = await content(`/${pw.slug}/`, { method: "POST", body: new URLSearchParams({ password: "hunter2" }) });
+		const pwUnlock = await content(`/${pw.slug}/`, { method: "POST", body: new URLSearchParams({ password: "hunter22" }) });
 		const unlocked = pwUnlock.headers.get("location")!;
 		expect((await content(`/${link.slug}/`)).status).toBe(200);
 		expect((await content(new URL(preview).pathname)).status).toBe(200);
@@ -161,7 +162,7 @@ describe("soft delete visibility", () => {
 			expect(res.status, path).toBe(404);
 			expect(await res.text()).toContain("Nothing here");
 		}
-		const post = await content(`/${pw.slug}/`, { method: "POST", body: new URLSearchParams({ password: "hunter2" }) });
+		const post = await content(`/${pw.slug}/`, { method: "POST", body: new URLSearchParams({ password: "hunter22" }) });
 		expect(post.status).toBe(404);
 	});
 
@@ -180,7 +181,7 @@ describe("soft delete visibility", () => {
 
 	it("restores everything as it was, but private and with old links revoked", async () => {
 		const user = await newUser();
-		const art = await updateArtifact(env, user.id, (await publish(user.id, { visibility: "password", password: "pw" })).id, {
+		const art = await updateArtifact(env, user.id, (await publish(user.id, { visibility: "password", password: "pw-123456" })).id, {
 			files: [{ path: "extra.css", content: "a{}" }],
 			message: "v2",
 		});

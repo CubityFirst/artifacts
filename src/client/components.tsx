@@ -409,7 +409,10 @@ export function Thumbnail({ artifact }: { artifact: Artifact }) {
 					title=""
 					tabIndex={-1}
 					loading="lazy"
-					sandbox="allow-scripts allow-same-origin"
+					// No allow-same-origin: every thumbnail on the page comes from the one content origin, and frames
+					// that share an origin can read each other. Without it each frame is isolated, so a page in one
+					// artifact can't reach the signed URL or contents of another.
+					sandbox="allow-scripts"
 					onLoad={() => setLoaded(true)}
 					style={{ transform: `scale(${scale})`, opacity: loaded ? 1 : 0 }}
 				/>
