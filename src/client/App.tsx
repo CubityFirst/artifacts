@@ -96,8 +96,7 @@ function SignIn() {
 
 function Shell() {
 	const me = useMe();
-	const { pathname, search } = useLocation();
-	const visibility = search.get("visibility");
+	const { pathname } = useLocation();
 	const name = me.user.name || me.user.email || "Account";
 	const onDetail = match("/a/:id", pathname) !== null;
 	const [collapsed, toggleSidebar] = useSidebarCollapsed(onDetail);
@@ -112,10 +111,7 @@ function Shell() {
 
 	const onGallery = !pathname.startsWith("/a/") && !["/settings", "/admin", "/trash"].includes(pathname);
 	const nav = [
-		{ href: "/", label: "All artifacts", icon: "grid", active: onGallery && !visibility },
-		{ href: "/?visibility=link", label: "Shared", icon: "globe", active: onGallery && visibility === "link" },
-		{ href: "/?visibility=password", label: "Password", icon: "key", active: onGallery && visibility === "password" },
-		{ href: "/?visibility=private", label: "Private", icon: "lock", active: onGallery && visibility === "private" },
+		{ href: "/", label: "Artifacts", icon: "grid", active: onGallery },
 		{ href: "/trash", label: "Trash", icon: "trash", active: pathname === "/trash" },
 	];
 

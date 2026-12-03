@@ -15,7 +15,8 @@ import { authenticateBearer, type TokenRow } from "./tokens.ts";
  * Direct uploads for scripts and CLIs, so local files don't have to pass through a model's context.
  * Same access tokens as MCP (`Authorization: Bearer art_…`), multipart/form-data bodies:
  *
- *   POST /v1/artifacts       create: file (repeatable), title, description, entry, visibility, password, model, message
+ *   POST /v1/artifacts       create: file (repeatable), title, description, entry, visibility, password, model, message,
+ *                            expires_in_days, temporary (trash it at expiry; default 7 days, shared by link)
  *   POST /v1/artifacts/:id   new version: file, delete (repeatable), replace_all, title, description, entry, model, message
  *   GET  /v1/me              check a token
  *
@@ -53,9 +54,13 @@ upload.post("/artifacts", async (c) => {
 	if (visibility !== undefined && !["private", "link", "password"].includes(visibility)) {
 		throw new ArtifactError('visibility must be "private", "link" or "password"');
 	}
+	const days = optional(form, "expires_in_days");
+	if (days !== undefined && !/^\d+(\.\d+)?$/.test(days.trim())) throw new ArtifactError("expires_in_days must be a number of days");
 	const files = await fileParts(form);
 	if (!files.length) throw new ArtifactError("Attach at least one file");
 	const art = await createArtifact(c.env, c.var.user.id, {
+		expires_in_days: days === undefined ? undefined : Number(days),
+		temporary: flag(form, "temporary"),
 		title: optional(form, "title"),
 		description: optional(form, "description"),
 		entry: optional(form, "entry"),
@@ -74,7 +79,7 @@ upload.post("/artifacts/:id", async (c) => {
 	const art = await updateArtifact(c.env, c.var.user.id, c.req.param("id"), {
 		files: await fileParts(form),
 		delete_paths: form.getAll("delete").filter((v): v is string => typeof v === "string" && v !== ""),
-		replace_all: ["1", "true", "yes"].includes(optional(form, "replace_all") ?? ""),
+		replace_all: flag(form, "replace_all"),
 		title: optional(form, "title"),
 		description: optional(form, "description"),
 		entry: optional(form, "entry"),
@@ -99,6 +104,10 @@ async function readForm(request: Request): Promise<FormData> {
 function optional(form: FormData, name: string): string | undefined {
 	const v = form.get(name);
 	return typeof v === "string" ? v : undefined;
+}
+
+function flag(form: FormData, name: string): boolean {
+	return ["1", "true", "yes"].includes(optional(form, name) ?? "");
 }
 
 async function fileParts(form: FormData): Promise<FileInput[]> {

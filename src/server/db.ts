@@ -155,6 +155,11 @@ const MIGRATIONS: string[][] = [
 		)`,
 		REVOKE_PASSWORD_LINKS,
 	],
+	// Temporary artifacts: with delete_on_expiry = 1, the hourly cron moves the artifact to trash once expires_at passes.
+	[
+		`ALTER TABLE artifacts ADD COLUMN delete_on_expiry INTEGER NOT NULL DEFAULT 0`,
+		`CREATE INDEX IF NOT EXISTS artifacts_temporary ON artifacts(expires_at) WHERE delete_on_expiry = 1 AND deleted_at IS NULL`,
+	],
 ];
 
 let ready: Promise<void> | undefined;

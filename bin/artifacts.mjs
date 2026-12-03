@@ -32,6 +32,9 @@ Options:
   -e, --entry <path>        File that opens first (default: index.html, README.md, then the first top-level file)
       --link                Anyone with the URL can open it (default: private)
       --password <pw>       URL + password
+      --temp                Temporary hand-off (e.g. a .zip): shared by link, then moved to trash
+                            when it expires (default 7 days; set with --expires)
+      --expires <days>      The link stops working after this many days
       --model <id>          Model that made it
   -m, --message <text>      Change note for version history
       --to <id>             Update this artifact instead of creating one
@@ -55,9 +58,10 @@ const FLAGS = {
 	"-m": "message", "--message": "message",
 	"--to": "to",
 	"--delete": "delete",
+	"--expires": "expires",
 	"--server": "server",
 };
-const SWITCHES = { "--link": "link", "--replace-all": "replace_all", "--json": "json", "-h": "help", "--help": "help" };
+const SWITCHES = { "--link": "link", "--temp": "temp","--replace-all": "replace_all", "--json": "json", "-h": "help", "--help": "help" };
 
 function parseArgs(argv) {
 	const opts = { paths: [], delete: [] };
@@ -291,8 +295,11 @@ function defaultTitle(args) {
 async function upload(opts) {
 	if (!opts.paths.length) throw new UsageError("Give at least one file or folder to upload");
 	if (opts.link && opts.password) throw new UsageError("Use --link or --password, not both");
-	if (opts.to && (opts.link || opts.password)) {
-		throw new UsageError("--link/--password only apply when creating; change sharing on the dashboard or over MCP");
+	if (opts.to && (opts.link || opts.password || opts.temp || opts.expires !== undefined)) {
+		throw new UsageError("--link/--password/--temp/--expires only apply when creating; change sharing on the dashboard or over MCP");
+	}
+	if (opts.expires !== undefined && !(/^\d+(\.\d+)?$/.test(opts.expires) && Number(opts.expires) > 0 && Number(opts.expires) <= 365)) {
+		throw new UsageError("--expires takes a number of days, more than 0 and at most 365");
 	}
 	if (!opts.to && (opts.delete.length || opts.replace_all)) throw new UsageError("--delete and --replace-all need --to <id>");
 	const origin = serverUrl(opts);
@@ -311,8 +318,10 @@ async function upload(opts) {
 		for (const p of opts.delete) field("delete", p);
 		if (opts.replace_all) field("replace_all", "true");
 	} else {
-		field("visibility", opts.password ? "password" : opts.link ? "link" : "private");
+		field("visibility", opts.password ? "password" : opts.link || opts.temp ? "link" : "private");
 		field("password", opts.password);
+		field("expires_in_days", opts.expires);
+		if (opts.temp) field("temporary", "true");
 	}
 	for (const f of files) form.append("file", await openAsBlob(f.local), f.path);
 
@@ -325,7 +334,10 @@ async function upload(opts) {
 		const total = files.reduce((n, f) => n + f.size, 0);
 		console.error(
 			`${opts.to ? "Updated" : "Published"} "${art.title}" (${art.id}, v${art.version}, ${art.visibility}): ` +
-				`${files.length} file${files.length === 1 ? "" : "s"}, ${mb(total)}`,
+				`${files.length} file${files.length === 1 ? "" : "s"}, ${mb(total)}` +
+				(art.expires_at
+					? `; ${art.delete_on_expiry ? "moves to trash" : "link expires"} ${new Date(art.expires_at).toLocaleString()}`
+					: ""),
 		);
 		console.log(art.url ?? art.dashboard_url);
 	}

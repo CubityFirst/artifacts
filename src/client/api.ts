@@ -11,6 +11,8 @@ export interface Artifact {
 	has_password: boolean;
 	expires_at: number | null;
 	expired: boolean;
+	/** Temporary: the artifact moves to trash at expires_at. */
+	delete_on_expiry: boolean;
 	version: number;
 	size_bytes: number;
 	file_count: number;
@@ -131,7 +133,13 @@ export const api = {
 	update: (id: string, body: { title?: string; description?: string }) => request<Artifact>("PATCH", `/artifacts/${id}`, body),
 	share: (
 		id: string,
-		body: { visibility?: Visibility; password?: string; expires_at?: number | null; regenerate_link?: boolean },
+		body: {
+			visibility?: Visibility;
+			password?: string;
+			expires_at?: number | null;
+			regenerate_link?: boolean;
+			delete_on_expiry?: boolean;
+		},
 	) => request<Artifact>("PUT", `/artifacts/${id}/sharing`, body),
 	restore: (id: string, version: number) => request<Artifact>("POST", `/artifacts/${id}/restore`, { version }),
 	remove: (id: string) => request<{ deleted: string }>("DELETE", `/artifacts/${id}`),

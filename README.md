@@ -49,6 +49,7 @@ MCP tool calls carry file contents as text the model has to write out, which is 
 node bin/artifacts.mjs login < token.txt          # or set ARTIFACTS_TOKEN; stored in Windows Credential Manager
 node bin/artifacts.mjs upload ./site -t "Benchmarks" --link    # prints the link
 node bin/artifacts.mjs upload chart.png=img/chart.png --to <id> -m "New chart"   # new version
+node bin/artifacts.mjs upload build.zip --temp                  # shared link; moves to trash after 7 days
 node bin/artifacts.mjs help
 ```
 

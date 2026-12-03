@@ -119,6 +119,7 @@ api.put("/artifacts/:id/sharing", async (c) => {
 		password?: string;
 		expires_at?: number | null;
 		regenerate_link?: boolean;
+		delete_on_expiry?: boolean;
 	}>();
 	if (body.visibility && !["private", "link", "password"].includes(body.visibility)) {
 		throw new ArtifactError("Invalid visibility");
@@ -128,6 +129,7 @@ api.put("/artifacts/:id/sharing", async (c) => {
 		password: body.password || undefined,
 		expires_at: body.expires_at,
 		regenerate_link: !!body.regenerate_link,
+		delete_on_expiry: typeof body.delete_on_expiry === "boolean" ? body.delete_on_expiry : undefined,
 	});
 	return c.json(serializeArtifact(c.env, art));
 });
