@@ -438,21 +438,30 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 	const [password, setPassword] = useState("");
 	const [showPassword, setShowPassword] = useState(false);
 	// A past expiry isn't a useful starting value (and the server rejects it): start from "Never".
-	const [expires, setExpires] = useState(art.expires_at && !art.expired ? toLocalInput(art.expires_at) : "");
+	const initialExpires = art.expires_at && !art.expired ? toLocalInput(art.expires_at) : "";
+	const [expires, setExpires] = useState(initialExpires);
+	const [deleteOnExpiry, setDeleteOnExpiry] = useState(art.delete_on_expiry);
 	const [busy, setBusy] = useState(false);
 	const [confirmRegen, setConfirmRegen] = useState(false);
 
 	useEffect(() => {
 		setVisibility(art.visibility);
-		setExpires(art.expires_at && !art.expired ? toLocalInput(art.expires_at) : "");
+		setExpires(initialExpires);
+		setDeleteOnExpiry(art.delete_on_expiry);
 		setPassword("");
-	}, [art.visibility, art.expires_at, art.expired]);
+	}, [art.visibility, initialExpires, art.delete_on_expiry]);
 
 	const expiresMs = expires ? new Date(expires).getTime() : null;
+	// The field only holds minutes, so compare what it shows: an untouched field mustn't resend a rounded expiry.
+	// An expired link always sends its new value, so saving reopens it.
+	const sendExpiry = visibility !== "private" && (expires !== initialExpires || art.expired);
+	// Auto-delete rides on the link's expiry, so it is only offered (and sent) while a shared link has a date.
+	const canAutoDelete = visibility !== "private" && !!expiresMs;
 	const dirty =
 		visibility !== art.visibility ||
 		!!password ||
-		(visibility !== "private" && expiresMs !== art.expires_at);
+		sendExpiry ||
+		(canAutoDelete && deleteOnExpiry !== art.delete_on_expiry);
 	const needsPassword = visibility === "password" && !art.has_password && !password;
 
 	const save = async () => {
@@ -461,7 +470,8 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 			await api.share(art.id, {
 				visibility,
 				password: password || undefined,
-				expires_at: visibility === "private" ? undefined : expiresMs,
+				expires_at: sendExpiry ? expiresMs : undefined,
+				delete_on_expiry: canAutoDelete ? deleteOnExpiry : undefined,
 			});
 			toast(visibility === "private" ? "Artifact is private" : "Sharing updated");
 			onSaved();
@@ -487,7 +497,41 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 					<span>No public link. Choose who can open it below to get one.</span>
 				</div>
 			)}
-			{art.expired && art.expires_at && art.visibility !== "private" ? (
+			{art.delete_on_expiry && art.expires_at && (art.expired || art.visibility === "private") ? (
+				// Once expired, or while private, the expiry controls aren't shown, so offer the one-click way out here.
+				<div className={art.expired ? "note note-warn note-temp" : "note note-temp"} role="status">
+					<span>
+						{art.expired ? (
+							<>
+								<strong>Expired {timeAgo(art.expires_at)}.</strong> Moves to trash within the hour.
+							</>
+						) : (
+							<>
+								<strong>Temporary.</strong> Moves to trash {formatDate(art.expires_at)} ({timeAgo(art.expires_at)}).
+							</>
+						)}
+					</span>
+					<button
+						type="button"
+						className="btn btn-sm"
+						disabled={busy}
+						onClick={async () => {
+							setBusy(true);
+							try {
+								await api.share(art.id, { delete_on_expiry: false });
+								toast("It will be kept");
+								onSaved();
+							} catch (err) {
+								toast(err instanceof Error ? err.message : "Couldn't update sharing", "error");
+							} finally {
+								setBusy(false);
+							}
+						}}
+					>
+						Keep it
+					</button>
+				</div>
+			) : art.expired && art.expires_at && art.visibility !== "private" ? (
 				<p className="note note-warn" role="status">
 					<strong>This link expired {timeAgo(art.expires_at)}.</strong> Visitors see a “Link expired” page. Save to reopen it
 					with no expiry, or pick a new date below.
@@ -582,6 +626,15 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 					<p className="hint">
 						{expiresMs ? `Stops working ${formatDate(expiresMs)} (${timeAgo(expiresMs)}).` : "Works until you change it."}
 					</p>
+					{canAutoDelete ? (
+						<label className="check-row">
+							<input type="checkbox" checked={deleteOnExpiry} onChange={(e) => setDeleteOnExpiry(e.target.checked)} />
+							<span>
+								Move the artifact to trash when the link expires
+								<span className="muted">For one-off hand-offs. You can restore it from Trash for 30 days.</span>
+							</span>
+						</label>
+					) : null}
 				</div>
 			) : null}
 

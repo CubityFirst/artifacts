@@ -1315,6 +1315,37 @@ textarea.input {
 	background: var(--warn-soft);
 	color: var(--warn);
 }
+.note-temp {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	background: var(--surface-2);
+	color: var(--fg-2);
+}
+.note-temp.note-warn {
+	background: var(--warn-soft);
+	color: var(--warn);
+}
+.check-row {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	margin-top: 4px;
+	font-size: 13px;
+	cursor: pointer;
+}
+.check-row input {
+	margin: 2px 0 0;
+	accent-color: var(--accent);
+}
+.check-row > span {
+	display: grid;
+	gap: 2px;
+}
+.check-row .muted {
+	font-size: 12.5px;
+}
 .subtle-section {
 	display: grid;
 	gap: 8px;
@@ -1540,6 +1571,18 @@ textarea.input {
 }
 .tabs-inline {
 	padding: 0;
+}
+.gallery-tabs {
+	margin: -6px 0 16px;
+}
+.gallery-tabs[hidden] {
+	display: none;
+}
+.gallery-tabs button:first-child {
+	padding-left: 0;
+}
+.gallery-tabs button:first-child[aria-selected="true"]::after {
+	left: 0;
 }
 .snippet {
 	border-radius: var(--radius);

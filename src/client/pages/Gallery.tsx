@@ -19,6 +19,13 @@ const SORTS = [
 	["title", "Title"],
 	["size", "Largest"],
 ] as const;
+/** Who-can-open-it views, shown as tabs. The first one is the unfiltered library. */
+const VIEWS: { value: Visibility | ""; label: string; hint: string }[] = [
+	{ value: "", label: "All", hint: "" },
+	{ value: "link", label: "Shared", hint: "Anyone with the link can open these" },
+	{ value: "password", label: "Password", hint: "Visitors enter a password first" },
+	{ value: "private", label: "Private", hint: "Only you can open these" },
+];
 
 export function GalleryPage() {
 	const { search } = useLocation();
@@ -123,13 +130,7 @@ export function GalleryPage() {
 			return next;
 		});
 
-	const VIEW: Record<Visibility, [string, string]> = {
-		link: ["Shared", "Anyone with the link can open these"],
-		password: ["Password", "Visitors enter a password first"],
-		private: ["Private", "Only you can open these"],
-	};
-	const view = visibility ? VIEW[visibility] : undefined;
-	const title = view?.[0] ?? "All artifacts";
+	const view = VIEWS.find((v) => v.value === visibility) ?? VIEWS[0];
 	const filtered = !!(q || kind || visibility);
 	const selecting = selected.size > 0;
 	// A brand-new library has nothing to search, filter or sort: lead with the onboarding instead.
@@ -139,12 +140,12 @@ export function GalleryPage() {
 		<div className="page">
 			<header className="page-head">
 				<div>
-					<h1>{title}</h1>
+					<h1>Artifacts</h1>
 					{emptyLibrary ? null : (
 						<p className="muted" aria-live="polite">
 							{!data
 								? " "
-								: `${view ? `${view[1]} · ` : ""}${
+								: `${view.hint ? `${view.hint} · ` : ""}${
 										filtered
 											? `${data.total} of ${totals.count} ${totals.count === 1 ? "artifact" : "artifacts"}`
 											: `${totals.count} ${totals.count === 1 ? "artifact" : "artifacts"} · ${formatBytes(totals.bytes)}`
@@ -170,6 +171,35 @@ export function GalleryPage() {
 					)}
 				</label>
 			</header>
+
+			<div
+				className="tabs tabs-inline gallery-tabs"
+				role="tablist"
+				aria-label="Filter by who can open it"
+				hidden={emptyLibrary}
+				onKeyDown={(e) => {
+					const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+					if (!step) return;
+					e.preventDefault();
+					const tabs = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+					const next = tabs[(VIEWS.indexOf(view) + step + tabs.length) % tabs.length];
+					next.focus();
+					next.click();
+				}}
+			>
+				{VIEWS.map((v) => (
+					<button
+						key={v.value}
+						type="button"
+						role="tab"
+						aria-selected={v === view}
+						tabIndex={v === view ? 0 : -1}
+						onClick={() => setParam("visibility", v.value)}
+					>
+						{v.label}
+					</button>
+				))}
+			</div>
 
 			<div className="toolbar" hidden={emptyLibrary}>
 				<div className="chips" role="group" aria-label="Filter by type">
@@ -267,7 +297,13 @@ export function GalleryPage() {
 										<Icon name={kindIcon(a.kind)} size={13} />
 										{KIND_LABEL[a.kind]}
 									</span>
-									<span className="muted">{timeAgo(a.updated_at)}</span>
+									{a.delete_on_expiry && a.expires_at ? (
+										<span className="muted" title="Temporary: moves to trash when its link expires">
+											{a.expired ? "Trash pending" : `Trash ${timeAgo(a.expires_at)}`}
+										</span>
+									) : (
+										<span className="muted">{timeAgo(a.updated_at)}</span>
+									)}
 								</div>
 								{a.source || a.model ? (
 									<div className="card-source muted" title={[sourceLabel(a.source), a.model].filter(Boolean).join(" · ")}>

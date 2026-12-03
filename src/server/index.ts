@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { api } from "./api.ts";
-import { deleteUserData, purgeTrash } from "./artifacts.ts";
+import { deleteUserData, purgeTrash, trashExpired } from "./artifacts.ts";
 import { type AppEnv, authRoutes, sessionMiddleware } from "./auth.ts";
 import { handleContent } from "./content.ts";
 import { ensureSchema, getMeta, setMeta } from "./db.ts";
@@ -86,6 +86,8 @@ export default {
 			...prunePasswordAttempts(env.DB, now),
 		]);
 		ctx.waitUntil(syncDeletedUsers(env));
+		const trashed = await trashExpired(env, now);
+		if (trashed) console.log(`Moved ${trashed} expired temporary artifact(s) to trash`);
 		// Awaited, not waitUntil: a purge cut off between an artifact's D1 and R2 deletes would orphan its files.
 		await purgeExpiredTrash(env);
 	},

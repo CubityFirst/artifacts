@@ -12,9 +12,11 @@ import {
 	listArtifacts,
 	listFiles,
 	listVersions,
+	MAX_EXPIRY_DAYS,
 	restoreVersion,
 	serializeArtifact,
 	setSharing,
+	TEMPORARY_DEFAULT_DAYS,
 	TRASH_TTL_MS,
 	trashArtifact,
 	updateArtifact,
@@ -131,7 +133,9 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 			instructions:
 				"Hosts files and sites you publish for the user to view and share. Create with publish_artifact; change with " +
 				"edit_artifact_file (text find/replace) or update_artifact (files, title, entry). File changes create a new version. " +
-				'Link site files with relative URLs ("style.css", not "/style.css").',
+				'Link site files with relative URLs ("style.css", not "/style.css"). ' +
+				"For a one-off hand-off the user wants as a link (a .zip, a build, an export), temporary: true shares it by link " +
+				"and moves it to trash after 7 days.",
 		},
 	);
 	const source = `mcp:${token.name}`;
@@ -152,8 +156,21 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 				visibility: z
 					.enum(VISIBILITY)
 					.optional()
-					.describe('Default "private" (owner only). "link": anyone with the URL. "password": URL + password.'),
+					.describe('Default "private" (owner only), or "link" when temporary. "link": anyone with the URL. "password": URL + password.'),
 				password: z.string().optional().describe(`Required for "password"; at least ${LIMITS.minPassword} characters.`),
+				temporary: z
+					.boolean()
+					.optional()
+					.describe(
+						`For hand-offs like a .zip to download: moves to trash when it expires (default ${TEMPORARY_DEFAULT_DAYS} days). ` +
+							'Default visibility becomes "link".',
+					),
+				expires_in_days: z
+					.number()
+					.positive()
+					.max(MAX_EXPIRY_DAYS)
+					.optional()
+					.describe("The link stops working after this many days. Without temporary, the artifact itself is kept."),
 				model: z.string().optional().describe(MODEL_TEXT),
 			},
 			annotations: { destructiveHint: false, openWorldHint: true },
@@ -310,8 +327,16 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 					.string()
 					.optional()
 					.describe(`Required when switching to "password"; at least ${LIMITS.minPassword} characters.`),
-				expires_at: z.string().nullable().optional().describe("ISO 8601 time when sharing stops; null = never."),
+				expires_at: z
+					.string()
+					.nullable()
+					.optional()
+					.describe("ISO 8601 time when sharing stops; null = never (also cancels delete_on_expiry)."),
 				regenerate_link: z.boolean().optional().describe("New URL; the old one and unlocked links stop working."),
+				delete_on_expiry: z
+					.boolean()
+					.optional()
+					.describe("true: move the artifact to trash once it expires (needs an expiry). false: keep it."),
 			},
 			annotations: { destructiveHint: true, idempotentHint: false },
 		},

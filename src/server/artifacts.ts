@@ -44,7 +44,14 @@ export interface ArtifactRow {
 	updated_at: number;
 	/** Set while the artifact is in trash; null otherwise. */
 	deleted_at: number | null;
+	/** 1 = temporary: the hourly cron moves it to trash once expires_at passes. Only meaningful with an expiry. */
+	delete_on_expiry: number;
 }
+
+/** Days a temporary artifact lives when no expiry is given, and the longest expiry a publish can ask for. */
+export const TEMPORARY_DEFAULT_DAYS = 7;
+export const MAX_EXPIRY_DAYS = 365;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface FileRow {
 	artifact_id: string;
@@ -506,11 +513,25 @@ export interface CreateInput {
 	message?: string;
 	source?: string;
 	model?: string;
+	/** The share link stops working after this many days. */
+	expires_in_days?: number;
+	/** Move the artifact to trash when it expires. Defaults the expiry to 7 days and visibility to "link". */
+	temporary?: boolean;
+}
+
+function expiryFromDays(days: number | undefined, temporary: boolean | undefined, now: number): number | null {
+	if (days === undefined) return temporary ? now + TEMPORARY_DEFAULT_DAYS * DAY_MS : null;
+	if (!Number.isFinite(days) || days <= 0 || days > MAX_EXPIRY_DAYS) {
+		throw new ArtifactError(`expires_in_days must be more than 0 and at most ${MAX_EXPIRY_DAYS}`);
+	}
+	return now + Math.round(days * DAY_MS);
 }
 
 export async function createArtifact(env: Env, userId: string, input: CreateInput): Promise<ArtifactRow> {
+	// Validate the cheap options before storing any bytes.
+	const expiresAt = expiryFromDays(input.expires_in_days, input.temporary, Date.now());
+	const visibility = input.visibility ?? (input.temporary ? "link" : "private");
 	const id = randomId(12);
-	const visibility = input.visibility ?? "private";
 	const password = visibility === "password" ? checkPassword(input.password) : null;
 	const budget = await storageBudget(env, userId);
 	try {
@@ -527,8 +548,8 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 
 		const insert = env.DB.prepare(
 			`INSERT INTO artifacts (id, user_id, slug, title, description, kind, entry, visibility, password_hash, current_version,
-			   size_bytes, stored_bytes, file_count, source, model, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+			   size_bytes, stored_bytes, file_count, source, model, created_at, updated_at, expires_at, delete_on_expiry)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		).bind(
 			id,
 			userId,
@@ -546,6 +567,8 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 			model,
 			now,
 			now,
+			expiresAt,
+			input.temporary ? 1 : 0,
 		);
 		// The artifact row goes first in the same transaction so the versions' foreign keys resolve.
 		await writeVersion(
@@ -740,6 +763,8 @@ export interface SharingInput {
 	password?: string;
 	expires_at?: number | null;
 	regenerate_link?: boolean;
+	/** Move the artifact to trash when expires_at passes. Cleared whenever the expiry is removed. */
+	delete_on_expiry?: boolean;
 }
 
 export async function setSharing(env: Env, userId: string, id: string, input: SharingInput): Promise<ArtifactRow> {
@@ -766,11 +791,27 @@ export async function setSharing(env: Env, userId: string, id: string, input: Sh
 		}
 		expiresAt = input.expires_at;
 	}
+	let deleteOnExpiry = input.delete_on_expiry ?? !!art.delete_on_expiry;
+	if (expiresAt === null) {
+		if (input.delete_on_expiry) throw new ArtifactError("Set an expiry to delete the artifact when it expires");
+		// "Never expires" keeps the artifact, even one that was temporary.
+		deleteOnExpiry = false;
+	}
 	await env.DB.batch([
 		env.DB.prepare(
-			`UPDATE artifacts SET visibility = ?, password_hash = ?, expires_at = ?, slug = ?, share_epoch = share_epoch + ?, updated_at = ?
+			`UPDATE artifacts SET visibility = ?, password_hash = ?, expires_at = ?, delete_on_expiry = ?, slug = ?,
+			   share_epoch = share_epoch + ?, updated_at = ?
 			 WHERE id = ? AND deleted_at IS NULL`,
-		).bind(visibility, passwordHash, expiresAt, input.regenerate_link ? randomId(12) : art.slug, bumpEpoch ? 1 : 0, Date.now(), id),
+		).bind(
+			visibility,
+			passwordHash,
+			expiresAt,
+			deleteOnExpiry ? 1 : 0,
+			input.regenerate_link ? randomId(12) : art.slug,
+			bumpEpoch ? 1 : 0,
+			Date.now(),
+			id,
+		),
 		// A new (or removed) password starts the attempt counters and the owner's failure count from zero.
 		...(passwordHash !== art.password_hash ? resetPasswordAttempts(env.DB, id) : []),
 	]);
@@ -816,9 +857,31 @@ export async function trashArtifact(env: Env, userId: string, id: string): Promi
 	return { ...art, deleted_at: now, visibility: "private", password_hash: null, share_epoch: art.share_epoch + 1 };
 }
 
+/**
+ * Moves temporary artifacts whose expiry has passed to trash, exactly as a manual delete would (private, links
+ * revoked). It also clears delete_on_expiry, so restoring one from trash keeps it instead of re-trashing it an
+ * hour later. Returns how many it moved.
+ */
+export async function trashExpired(env: Env, now = Date.now()): Promise<number> {
+	const res = await env.DB.prepare(
+		`UPDATE artifacts SET deleted_at = ?, visibility = 'private', password_hash = NULL, share_epoch = share_epoch + 1,
+		   delete_on_expiry = 0
+		 WHERE delete_on_expiry = 1 AND deleted_at IS NULL AND expires_at <= ?`,
+	)
+		.bind(now, now)
+		.run();
+	return res.meta.changes;
+}
+
 export async function restoreFromTrash(env: Env, userId: string, id: string): Promise<ArtifactRow> {
-	const res = await env.DB.prepare(`UPDATE artifacts SET deleted_at = NULL WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL`)
-		.bind(id, userId)
+	// One trashed by hand while temporary keeps its pending expiry, unless that has already passed: a restore
+	// means "keep it", so it shouldn't go straight back to trash on the next sweep.
+	const res = await env.DB.prepare(
+		`UPDATE artifacts SET deleted_at = NULL,
+		   delete_on_expiry = CASE WHEN expires_at <= ? THEN 0 ELSE delete_on_expiry END
+		 WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL`,
+	)
+		.bind(Date.now(), id, userId)
 		.run();
 	if (!res.meta.changes) throw new ArtifactError(`Artifact ${id} is not in trash`, 404);
 	return getOwnedArtifact(env, userId, id);
@@ -945,6 +1008,8 @@ export function serializeArtifact(env: Env, art: ArtifactRow) {
 		has_password: !!art.password_hash,
 		expires_at: art.expires_at,
 		expired: art.expires_at !== null && art.expires_at <= Date.now(),
+		/** Temporary: moves to trash at expires_at. */
+		delete_on_expiry: !!art.delete_on_expiry,
 		version: art.current_version,
 		size_bytes: art.size_bytes,
 		file_count: art.file_count,
