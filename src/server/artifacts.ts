@@ -11,6 +11,13 @@ import { resetPasswordAttempts } from "./throttle.ts";
 
 export const LIMITS = {
 	maxFileBytes: 50 * 1024 * 1024,
+	/**
+	 * Largest text file edit_artifact_file will open. An edit holds the decoded string (up to 2 bytes per character),
+	 * a fresh copy per replacement, and the re-encoded bytes being hashed and stored, all at once. A 50 MB file would
+	 * pass the Worker's 128 MB memory limit; 5 MB keeps the worst case under half of it. Bigger files can still be
+	 * replaced whole with update_artifact. Checked against the stored size, before the body is read.
+	 */
+	maxEditBytes: 5 * 1024 * 1024,
 	maxArtifactBytes: 200 * 1024 * 1024,
 	maxFiles: 2000,
 	maxTitle: 200,
@@ -704,6 +711,12 @@ export async function editArtifactFile(
 		const file = files.find((f) => f.path === target);
 		if (!file) throw new ArtifactError(`No file "${target}" in artifact ${id}`, 404);
 		if (!isTextType(file.content_type)) throw new ArtifactError(`"${target}" is not a text file`);
+		if (file.size > LIMITS.maxEditBytes) {
+			throw new ArtifactError(
+				`"${target}" is over the ${mb(LIMITS.maxEditBytes)} limit for edits; upload the changed file with update_artifact instead`,
+				413,
+			);
+		}
 		const obj = await env.FILES.get(blobKey(id, file.sha256));
 		if (!obj) throw new ArtifactError(`File body for "${target}" is missing`, 404);
 		let text = await obj.text();

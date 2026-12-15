@@ -1,7 +1,16 @@
 import { type ArtifactRow, type ContentToken, type FileRow, blobKey } from "./artifacts.ts";
 import { signToken, verifyPassword, verifyToken } from "./crypto.ts";
 import { kindFor } from "./mime.ts";
-import { renderCode, renderMarkdown, renderMedia, renderMessage, renderPasswordGate } from "./render.ts";
+import {
+	MAX_MARKDOWN_BYTES,
+	MAX_PREVIEW_BYTES,
+	renderCode,
+	renderMarkdown,
+	renderMedia,
+	renderMessage,
+	renderPasswordGate,
+	renderTooLarge,
+} from "./render.ts";
 import { beginAttempt, recordFailure, recordSuccess } from "./throttle.ts";
 
 /**
@@ -97,16 +106,15 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 }
 
 function rest(segments: string[], from: number): string {
-	return segments
-		.slice(from)
-		.map((s) => {
-			try {
-				return decodeURIComponent(s);
-			} catch {
-				return s;
-			}
-		})
-		.join("/");
+	return segments.slice(from).map(decodeSegment).join("/");
+}
+
+function decodeSegment(s: string): string {
+	try {
+		return decodeURIComponent(s);
+	} catch {
+		return s;
+	}
 }
 
 const COMMON_HEADERS = {
@@ -145,8 +153,10 @@ async function serveFile(
 	if (isEntry && file.path.includes("/") && kindFor(file.path, file.content_type) === "html") {
 		return Response.redirect(new URL(file.path.split("/").map(encodeURIComponent).join("/") + url.search, url).href, 302);
 	}
-	// Relative URL of the raw bytes, from wherever this response is being served.
-	const rawHref = `${(isEntry ? file.path : file.path.split("/").pop()!).split("/").map(encodeURIComponent).join("/")}?raw=1`;
+	// Relative URL of the raw bytes, from wherever this response is being served. Off the entry it is the request's own
+	// last segment, re-encoded: a hand-typed /slug/logs%2Fa.txt finds logs/a.txt, and its links must stay at that URL
+	// rather than resolve to /slug/a.txt. Re-encoding also keeps a segment like "x:y.md" from reading as a URL scheme.
+	const rawHref = `${isEntry ? file.path.split("/").map(encodeURIComponent).join("/") : encodeURIComponent(decodeSegment(url.pathname.split("/").pop()!))}?raw=1`;
 
 	const raw = url.searchParams.has("raw");
 	const download = url.searchParams.has("download");
@@ -167,12 +177,16 @@ async function serveFile(
 			let html: string;
 			if (viewer === "media") {
 				html = renderMedia(art.title, kind, file.path, file.content_type, rawHref, file.size);
+			} else if (file.size > MAX_PREVIEW_BYTES) {
+				// Decided from the stored size, before the body is fetched: rendering a big file could run the Worker out of memory.
+				html = renderTooLarge(art.title, file.path, file.size, rawHref);
 			} else {
 				const obj = await env.FILES.get(blobKey(art.id, file.sha256));
 				if (!obj) return renderMessage("Missing", "This file's contents are missing.", 404);
 				const text = await obj.text();
+				// Long Markdown shows as source: parsing it takes many times more memory than escaping it does.
 				html =
-					kind === "markdown"
+					kind === "markdown" && file.size <= MAX_MARKDOWN_BYTES
 						? renderMarkdown(art.title, text, file.path, rawHref)
 						: renderCode(art.title, file.path, text, rawHref);
 			}
