@@ -56,7 +56,11 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 		if (token.p && art.expires_at !== null && art.expires_at <= Date.now()) {
 			return renderMessage("This link has expired", "The owner set it to stop working. Ask them for a new link if you still need it.", 410);
 		}
-		return serve(request, env, art, token.v || art.current_version, rest(segments, 3), { privateCache: true, base });
+		return serve(request, env, art, token.v || art.current_version, rest(segments, 3), {
+			privateCache: true,
+			base,
+			compare: token.c === 1,
+		});
 	}
 
 	const slug = segments[1];
@@ -109,13 +113,19 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 		return renderPasswordGate(action);
 	}
 	if (request.method === "POST") return new Response("Method not allowed", { status: 405 });
-	return serve(request, env, art, art.current_version, rest(segments, 2), { privateCache: false, base: `/${slug}/` });
+	return serve(request, env, art, art.current_version, rest(segments, 2), {
+		privateCache: false,
+		base: `/${slug}/`,
+		compare: false,
+	});
 }
 
 interface ServeOptions {
 	privateCache: boolean;
 	/** The artifact's root on this origin, `/<slug>/` or `/t/<token>/`. */
 	base: string;
+	/** Opened by the dashboard's compare view (a `/t/` link signed with `c`): web pages get the scroll-sync script. */
+	compare: boolean;
 }
 
 /** Past the access checks: the zip of the whole artifact at its root, otherwise a file. */
@@ -227,10 +237,34 @@ async function serveFile(
 						? renderMarkdown(art.title, text, file.path, rawHref, zipHref)
 						: renderCode(art.title, file.path, text, rawHref, zipHref);
 			}
+			if (opts.compare) html += compareScript(env);
 			return new Response(request.method === "HEAD" ? null : html, {
 				headers: { ...COMMON_HEADERS, "content-type": "text/html; charset=utf-8", "cache-control": cacheControl },
 			});
 		}
+	}
+
+	// A web page in the compare view gets the scroll script appended. The bytes differ from the stored file, so
+	// this skips the etag and range handling below. The page streams through rather than being read into memory,
+	// since web pages have no size cap.
+	if (opts.compare && kind === "html" && navigating && !raw && !download) {
+		const headers = { ...COMMON_HEADERS, "content-type": file.content_type, "cache-control": cacheControl };
+		if (request.method === "HEAD") return new Response(null, { headers });
+		const obj = await env.FILES.get(blobKey(art.id, file.sha256));
+		if (!obj) return renderMessage("Missing", "This file's contents are missing.", 404);
+		const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+		const script = new TextEncoder().encode(compareScript(env));
+		// A failed read aborts `writable`, which errors the response rather than ending it early as if complete; a
+		// closed tab cancels the read. Either way there's nothing left to do, hence the empty catch.
+		obj.body
+			.pipeTo(writable, { preventClose: true })
+			.then(async () => {
+				const writer = writable.getWriter();
+				await writer.write(script);
+				await writer.close();
+			})
+			.catch(() => {});
+		return new Response(readable, { headers });
 	}
 
 	const etag = `"${file.sha256}"`;
@@ -329,4 +363,37 @@ async function findFile(env: Env, artifactId: string, version: number, path: str
 	return env.DB.prepare(`SELECT * FROM artifact_files WHERE artifact_id = ? AND version = ? AND path = ?`)
 		.bind(artifactId, version, path)
 		.first<FileRow>();
+}
+
+/**
+ * Scroll sync for the dashboard's compare view. The dashboard and the content origin are different origins, so it
+ * can't read or set a framed page's scroll position; this script, running inside the page, does both over
+ * postMessage, and only talks to the dashboard's origin.
+ *
+ * It is appended after the document instead of being spliced into <head> or <body>: the bytes stay untouched
+ * (whatever their charset), browsers parse trailing content into <body>, and the script is pure ASCII. A page
+ * whose own Content-Security-Policy forbids inline scripts won't run it, and only the window's scroll is synced,
+ * not scrolling inside an element; the dashboard says so when a page doesn't answer.
+ *
+ * It doesn't report the scroll that applying a received position causes, so the frames don't echo each other (a
+ * shorter page clamps the position, and echoing that back would pull the longer one up). Only that one position is
+ * skipped, so the reader's own scrolling right afterwards still gets through. It does answer with where it ended up
+ * ("at"), which the dashboard stores without passing on. Before the page goes away (a link
+ * followed inside the frame), it says so, so the dashboard doesn't keep counting on a page that may not answer.
+ */
+export function compareScript(env: Env): string {
+	const origin = JSON.stringify(new URL(env.APP_ORIGIN).origin).replace(/</g, "\\u003c");
+	const js = [
+		`const P=window.parent,O=${origin};if(P===window)return;let applied=null,raf=0;`,
+		`const tell=(t)=>P.postMessage({artifactsCompare:t,x:scrollX,y:scrollY},O);`,
+		`addEventListener("scroll",()=>{if(!raf)raf=requestAnimationFrame(()=>{raf=0;const a=applied;applied=null;`,
+		`if(!a||a.x!==scrollX||a.y!==scrollY)tell("scroll")})},{passive:true});`,
+		`addEventListener("message",(e)=>{const d=e.data;`,
+		`if(e.source!==P||e.origin!==O||!d||d.artifactsCompare!=="scrollTo")return;`,
+		`const x=scrollX,y=scrollY;scrollTo({left:+d.x||0,top:+d.y||0,behavior:"instant"});`,
+		`if(scrollX!==x||scrollY!==y)applied={x:scrollX,y:scrollY};tell("at")});`,
+		`addEventListener("pagehide",()=>tell("leave"));`,
+		`tell("ready")`,
+	].join("");
+	return `<script>(()=>{${js}})();</script>`;
 }

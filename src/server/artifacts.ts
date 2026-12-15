@@ -1272,6 +1272,12 @@ export interface ContentToken {
 	e: number;
 	/** 1 when a visitor earned this link by entering the password; such links also end when the share expires */
 	p?: 1;
+	/**
+	 * 1 for the dashboard's compare view. Pages opened with it carry a small script that reports their scroll
+	 * position to the dashboard and follows the other version's (content.ts), since the dashboard can't reach
+	 * into a frame on another origin to do that itself.
+	 */
+	c?: 1;
 }
 
 export function publicUrl(env: Env, art: Pick<ArtifactRow, "slug" | "visibility">): string | null {
@@ -1291,6 +1297,109 @@ export async function previewUrl(env: Env, art: ArtifactRow, version = 0, ttlMs 
 		e: Date.now() + ttlMs,
 	} satisfies ContentToken);
 	return `${env.CONTENT_ORIGIN}/t/${token}/`;
+}
+
+/**
+ * Preview URL for one side of the compare view. It names the version explicitly (never 0 = "current"), so a
+ * new version published mid-comparison doesn't swap what either side shows.
+ */
+export async function comparePreviewUrl(env: Env, art: ArtifactRow, version: number, ttlMs = 2 * 60 * 60 * 1000): Promise<string> {
+	const token = await signToken(env.SESSION_SECRET, {
+		a: art.id,
+		v: version,
+		s: art.share_epoch,
+		e: Date.now() + ttlMs,
+		c: 1,
+	} satisfies ContentToken);
+	return `${env.CONTENT_ORIGIN}/t/${token}/`;
+}
+
+// ---------------------------------------------------------------------------
+// Comparing versions
+
+export type FileChange = "added" | "removed" | "changed" | "unchanged";
+
+export interface FileComparison {
+	path: string;
+	status: FileChange;
+	/** The file in the left-hand version, or null if it isn't there. */
+	from: { content_type: string; size: number } | null;
+	to: { content_type: string; size: number } | null;
+	/** Every side that has the file is text, so the dashboard can diff it line by line. */
+	text: boolean;
+}
+
+/**
+ * Files are content-addressed, so equal sha256s mean equal bytes; only the hashes are compared, never the files.
+ * A renamed file shows as removed plus added: paths are what a page links to, so a move is a real change.
+ */
+export function compareFileLists(from: FileRow[], to: FileRow[]): FileComparison[] {
+	const before = new Map(from.map((f) => [f.path, f]));
+	const after = new Map(to.map((f) => [f.path, f]));
+	const paths = [...new Set([...before.keys(), ...after.keys()])].sort();
+	return paths.map((path) => {
+		const a = before.get(path);
+		const b = after.get(path);
+		const status: FileChange = !a ? "added" : !b ? "removed" : a.sha256 === b.sha256 ? "unchanged" : "changed";
+		return {
+			path,
+			status,
+			from: a ? { content_type: a.content_type, size: a.size } : null,
+			to: b ? { content_type: b.content_type, size: b.size } : null,
+			text: [a, b].every((f) => !f || isTextType(f.content_type)),
+		};
+	});
+}
+
+/** Largest file the dashboard is sent for a line diff. The diff runs in the browser, so this also bounds its work. */
+export const MAX_DIFF_BYTES = 1024 * 1024;
+
+async function getVersion(env: Env, artifactId: string, version: number): Promise<VersionRow> {
+	const row = Number.isInteger(version)
+		? await env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
+				.bind(artifactId, version)
+				.first<VersionRow>()
+		: null;
+	if (!row) throw new ArtifactError(`Version ${version} not found`, 404);
+	return row;
+}
+
+/** Two versions of one artifact: what each one is, a preview URL for each, and which files differ. */
+export async function compareVersions(env: Env, art: ArtifactRow, fromVersion: number, toVersion: number) {
+	const [from, to] = await Promise.all([getVersion(env, art.id, fromVersion), getVersion(env, art.id, toVersion)]);
+	const [fromFiles, toFiles] = await Promise.all([listFiles(env, art.id, from.version), listFiles(env, art.id, to.version)]);
+	const side = async (v: VersionRow) => ({
+		version: v.version,
+		entry: v.entry,
+		kind: v.kind,
+		message: v.message,
+		source: v.source,
+		model: v.model,
+		size_bytes: v.size_bytes,
+		file_count: v.file_count,
+		created_at: v.created_at,
+		preview_url: await comparePreviewUrl(env, art, v.version),
+	});
+	return {
+		from: await side(from),
+		to: await side(to),
+		files: compareFileLists(fromFiles, toFiles),
+		max_diff_bytes: MAX_DIFF_BYTES,
+	};
+}
+
+/** One text file from one version, for the dashboard's line diff. */
+export async function readTextFile(env: Env, art: ArtifactRow, version: number, path: string): Promise<string> {
+	await getVersion(env, art.id, version);
+	const file = await env.DB.prepare(`SELECT * FROM artifact_files WHERE artifact_id = ? AND version = ? AND path = ?`)
+		.bind(art.id, version, path)
+		.first<FileRow>();
+	if (!file) throw new ArtifactError(`No file "${path}" in version ${version}`, 404);
+	if (!isTextType(file.content_type)) throw new ArtifactError(`"${path}" isn't a text file`);
+	if (file.size > MAX_DIFF_BYTES) throw new ArtifactError(`"${path}" is too big to compare line by line`, 413);
+	const obj = await env.FILES.get(blobKey(art.id, file.sha256));
+	if (!obj) throw new ArtifactError(`This file's contents are missing`, 404);
+	return obj.text();
 }
 
 /** Shape returned to API and MCP clients. */

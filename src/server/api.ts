@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { MiddlewareHandler } from "hono";
 import {
 	ArtifactError,
+	compareVersions,
 	deleteFromTrash,
 	deleteUserData,
 	estimatePrune,
@@ -14,6 +15,7 @@ import {
 	type PruneTarget,
 	pruneVersions,
 	purgeTrash,
+	readTextFile,
 	restoreFromTrash,
 	restoreVersion,
 	serializeArtifact,
@@ -146,6 +148,20 @@ api.get("/artifacts/:id", async (c) => {
 		versions,
 		failed_password_attempts_24h: art.visibility === "password" ? await recentFailures(c.env, art.id) : 0,
 	});
+});
+
+// Compare view: which files differ between two versions, and a pinned preview of each.
+api.get("/artifacts/:id/compare", async (c) => {
+	const art = await getOwnedArtifact(c.env, c.get("user").id, c.req.param("id"));
+	return c.json(await compareVersions(c.env, art, Number(c.req.query("from")), Number(c.req.query("to"))));
+});
+
+// One text file of one version, for the compare view's line diff. Same origin as the dashboard, unlike the
+// content origin, so the dashboard's connect-src can stay 'self'.
+api.get("/artifacts/:id/text", async (c) => {
+	const art = await getOwnedArtifact(c.env, c.get("user").id, c.req.param("id"));
+	const text = await readTextFile(c.env, art, Number(c.req.query("version")), c.req.query("path") ?? "");
+	return c.json({ text });
 });
 
 api.patch("/artifacts/:id", async (c) => {

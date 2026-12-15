@@ -138,6 +138,15 @@ const PATHS: Record<string, ReactNode> = {
 			<path d="M15 4v16" />
 		</>
 	),
+	// A frame split by a divider: the swipe compare.
+	compare: <path d="M12 2v20M9 5H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4M15 5h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4" />,
+	columns: (
+		<>
+			<rect x="3" y="4" width="7.5" height="16" rx="1.5" />
+			<rect x="13.5" y="4" width="7.5" height="16" rx="1.5" />
+		</>
+	),
+	swap: <path d="M4 8h15l-4-4M20 16H5l4 4" />,
 	// Kind glyphs
 	html: <path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14" />,
 	markdown: (

@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { ApiError, api, formatStorage, type Me, type StorageUsage } from "./api.ts";
 import { Avatar, Icon, StorageMeter, storageLevel } from "./components.tsx";
 import { AdminPage } from "./pages/Admin.tsx";
+import { ComparePage } from "./pages/Compare.tsx";
 import { DetailPage } from "./pages/Detail.tsx";
 import { GalleryPage } from "./pages/Gallery.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
@@ -107,13 +108,15 @@ function Shell() {
 	const me = useMe();
 	const { pathname } = useLocation();
 	const name = me.user.name || me.user.email || "Account";
-	const onDetail = match("/a/:id", pathname) !== null;
+	// The compare view gets the artifact page's roomy layout too.
+	const onDetail = match("/a/:id", pathname) !== null || match("/a/:id/compare", pathname) !== null;
 	const [collapsed, toggleSidebar] = useSidebarCollapsed(onDetail);
 	const storage = useStorageUsage(pathname);
 
 	let page: React.ReactNode;
 	let params: Record<string, string> | null;
 	if ((params = match("/a/:id", pathname))) page = <DetailPage key={params.id} id={params.id} />;
+	else if ((params = match("/a/:id/compare", pathname))) page = <ComparePage key={params.id} id={params.id} />;
 	else if (pathname === "/settings") page = <SettingsPage />;
 	else if (pathname === "/trash") page = <TrashPage />;
 	else if (pathname === "/admin" && me.user.is_admin) page = <AdminPage />;

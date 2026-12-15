@@ -160,6 +160,8 @@ export function DetailPage({ id }: { id: string }) {
 	const viewingOld = art.viewing_version === versionParam && art.viewing_version !== art.version;
 	const openUrl = art.url && !viewingOld ? art.url : art.preview_url;
 	const viewedAt = art.versions.find((v) => v.version === art.viewing_version)?.created_at;
+	// Opens on the version being looked at, against the one before it.
+	const compareHref = art.versions.length > 1 ? `/a/${art.id}/compare?to=${art.viewing_version}` : null;
 	const shareState =
 		art.visibility === "private" ? "Private" : art.expired ? "Expired" : art.visibility === "password" ? "Password" : "Shared";
 
@@ -216,6 +218,11 @@ export function DetailPage({ id }: { id: string }) {
 					>
 						<Icon name="maximize" size={16} />
 					</button>
+					{compareHref ? (
+						<Link href={compareHref} className="icon-btn" aria-label="Compare versions" title="Compare versions">
+							<Icon name="compare" size={16} />
+						</Link>
+					) : null}
 				</div>
 				<div className="detail-actions">
 					{art.url ? <CopyButton value={art.url} label="Copy link" className="btn copy-link" /> : null}
@@ -337,7 +344,13 @@ export function DetailPage({ id }: { id: string }) {
 							<DetailsPanel art={art} onSaved={reload} onDelete={() => setConfirmDelete(true)} />
 						) : null}
 						{panel.shown === "versions" ? (
-							<VersionsPanel art={art} restoring={restoring} onRestore={restore} onPrune={setPruning} />
+							<VersionsPanel
+								art={art}
+								compareHref={compareHref}
+								restoring={restoring}
+								onRestore={restore}
+								onPrune={setPruning}
+							/>
 						) : null}
 						{panel.shown === "files" ? <FilesPanel art={art} /> : null}
 					</div>
@@ -863,11 +876,13 @@ function TagsField({ art }: { art: ArtifactDetail }) {
 
 function VersionsPanel({
 	art,
+	compareHref,
 	restoring,
 	onRestore,
 	onPrune,
 }: {
 	art: ArtifactDetail;
+	compareHref: string | null;
 	restoring: number | null;
 	onRestore: (version: number) => void;
 	/** Asks to delete versions; the page confirms first. */
@@ -878,7 +893,13 @@ function VersionsPanel({
 	const keepN = Number(keep);
 	const keepValid = Number.isInteger(keepN) && keepN >= 1 && keepN <= older;
 	return (
-		<div className="stack">
+		<div className="stack versions-panel">
+			{/* Also here because the top bar's preview tools are hidden on phones. */}
+			{compareHref ? (
+				<Link href={compareHref} className="btn btn-sm versions-compare">
+					<Icon name="compare" size={15} /> Compare versions
+				</Link>
+			) : null}
 			<ol className="versions">
 				{art.versions.map((v) => {
 					const current = v.version === art.version;
