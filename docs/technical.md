@@ -88,3 +88,9 @@ One request can be at most 100 MB (Cloudflare's request limit on Free/Pro plans)
 `.dev.vars` (gitignored) holds `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `SESSION_SECRET`, and the client's `OIDC_REGISTRATION_ACCESS_TOKEN` / `OIDC_REGISTRATION_CLIENT_URI`. The registration token is the only way to change the OIDC client, so back it up somewhere safe.
 
 `ARTIFACTS_TOKEN=art_… node scripts/mcp-smoke.mjs` runs end-to-end MCP and content checks against a running instance.
+
+## Tests and CI
+
+`npm test` runs the Worker tests inside a local workerd with test secrets and a stub for the identity provider's Worker (`vite.config.ts`), so it needs no Cloudflare account or network. `npm run typecheck` generates `.cloudflare/types` offline with `cf workers types` first.
+
+GitHub Actions ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs `npm ci`, `npm run typecheck` and `npm test` on every pull request and on pushes to `main`. It needs no secrets.
