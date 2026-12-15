@@ -11,8 +11,10 @@ import {
 	LIMITS,
 	listArtifacts,
 	listFiles,
+	listTrash,
 	listVersions,
 	MAX_EXPIRY_DAYS,
+	restoreFromTrash,
 	restoreVersion,
 	serializeArtifact,
 	setSharing,
@@ -103,6 +105,7 @@ const VISIBILITY = ["private", "link", "password"] as const;
 const VISIBILITY_TEXT = '"private" (owner only), "link" (anyone with the URL) or "password" (URL + password).';
 const MODEL_TEXT = "Your model id.";
 const MESSAGE_TEXT = "Change note for version history.";
+const TRASH_DAYS = Math.round(TRASH_TTL_MS / (24 * 60 * 60 * 1000));
 
 function ok(data: unknown) {
 	return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
@@ -292,6 +295,8 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 		}),
 	);
 
+	// Trash is listed through list_artifacts rather than its own tool: every tool's schema costs context in every
+	// session, and one flag on a tool agents already know is cheaper than a second listing tool.
 	server.registerTool(
 		"list_artifacts",
 		{
@@ -302,12 +307,32 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 				kind: z
 					.enum(["html", "markdown", "image", "video", "audio", "pdf", "code", "text", "data", "file"])
 					.optional(),
+				trash: z
+					.boolean()
+					.optional()
+					.describe("true: list deleted artifacts instead, newest first, with when each is purged. No query or kind."),
 				limit: z.number().int().min(1).max(100).optional().describe("Default 25."),
 				offset: z.number().int().min(0).optional(),
 			},
 			annotations: { readOnlyHint: true },
 		},
-		wrap(async ({ query, kind, limit, offset }) => {
+		wrap(async ({ query, kind, trash, limit, offset }) => {
+			if (trash) {
+				// Silently ignoring a filter would return the whole trash and look like a match.
+				if (query !== undefined || kind !== undefined) throw new ArtifactError("query and kind can't be combined with trash");
+				const res = await listTrash(env, user.id, { limit: limit ?? 25, offset });
+				return {
+					total: res.total,
+					offset: res.offset,
+					items: res.items.map((a) => ({
+						id: a.id,
+						title: a.title,
+						kind: a.kind,
+						deleted_at: new Date(a.deleted_at!).toISOString(),
+						purge_at: new Date(a.deleted_at! + TRASH_TTL_MS).toISOString(),
+					})),
+				};
+			}
 			const res = await listArtifacts(env, user.id, { q: query, kind, limit: limit ?? 25, offset });
 			return { total: res.total, offset: res.offset, items: res.items.map((a) => serializeArtifact(env, a)) };
 		}),
@@ -355,13 +380,47 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 		"delete_artifact",
 		{
 			title: "Delete artifact",
-			description: "Moves to trash; links stop working. Restorable for 30 days from the dashboard.",
+			description: `Moves to trash; links stop working. Undo within ${TRASH_DAYS} days with restore_artifact (it comes back private).`,
 			inputSchema: { id: z.string() },
 			annotations: { destructiveHint: true, idempotentHint: true },
 		},
 		wrap(async ({ id }) => {
 			const art = await trashArtifact(env, user.id, id);
 			return { deleted: art.id, title: art.title, purge_at: new Date(art.deleted_at! + TRASH_TTL_MS).toISOString() };
+		}),
+	);
+
+	server.registerTool(
+		"restore_artifact",
+		{
+			title: "Restore artifact",
+			description:
+				"Bring back a deleted artifact from trash (find ids with list_artifacts trash: true). It comes back private and " +
+				"its old links stay dead, so tell the user; share it again with set_artifact_sharing.",
+			inputSchema: { id: z.string() },
+			annotations: { destructiveHint: false, idempotentHint: false },
+		},
+		wrap(async ({ id }) => {
+			const art = await restoreFromTrash(env, user.id, id);
+			// Deleting made it private and revoked every link (trashArtifact); spell that out so the agent passes it on.
+			// Re-sharing reuses the old URL unless regenerate_link, which is worth knowing before sharing it again.
+			let note =
+				"Restored as private. Its share link and any password or preview links stopped working when it was deleted. " +
+				"To share it again, call set_artifact_sharing; that brings back the same URL unless regenerate_link is true.";
+			if (art.expires_at !== null && art.expires_at <= Date.now()) {
+				// Typical for a temporary artifact the cron trashed: re-sharing alone would give a link that's already expired.
+				note += " Its sharing expiry has passed, so also set expires_at (null for never) when sharing it again.";
+			} else if (art.delete_on_expiry && art.expires_at !== null) {
+				// The restore is already committed, so formatting the date must not throw: the dashboard API accepts any
+				// finite future expiry, including ones past the range Date can represent.
+				const at = new Date(art.expires_at);
+				const when = Number.isNaN(at.getTime()) ? "when it expires" : `at ${at.toISOString()}`;
+				// A new share ends at the expiry itself; the move to trash waits for the next hourly sweep.
+				note +=
+					` It is still temporary: if shared again, the link stops working ${when}, and the next hourly sweep after that ` +
+					"moves it back to trash.";
+			}
+			return { ...serializeArtifact(env, art), note };
 		}),
 	);
 

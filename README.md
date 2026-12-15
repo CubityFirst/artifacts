@@ -8,7 +8,7 @@ Runs as one Cloudflare Worker (D1 + R2). Artifacts are served from a separate, c
 
 ## Connecting an assistant
 
-Create an access token on the dashboard's **Connect & settings** page; it has copy-paste setup for each client. The MCP tools are `publish_artifact`, `update_artifact`, `edit_artifact_file`, `get_artifact`, `list_artifacts`, `set_artifact_sharing` and `delete_artifact`.
+Create an access token on the dashboard's **Connect & settings** page; it has copy-paste setup for each client. The MCP tools are `publish_artifact`, `update_artifact`, `edit_artifact_file`, `get_artifact`, `list_artifacts`, `set_artifact_sharing`, `delete_artifact` and `restore_artifact`.
 
 For files already on disk (large or binary), skip MCP and upload with the CLI using the same token:
 
