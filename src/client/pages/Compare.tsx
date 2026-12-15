@@ -477,6 +477,10 @@ function useScrollSync(frames: RefObject<HTMLIFrameElement | null>[], enabled: b
 					send(other, p);
 					pos.current[other] = p;
 				}
+			} else if (d.artifactsCompare === "at") {
+				// Where a sent position actually landed (a shorter page stops at its end). Stored for the next time sync is
+				// turned on or a side reloads, and not passed on: the other side is already where it should be.
+				pos.current[i] = p;
 			}
 		};
 		window.addEventListener("message", onMessage);
@@ -663,8 +667,10 @@ function FileDiff({ id, cmp, file }: { id: string; cmp: Comparison; file: Change
 					const f = i === 0 ? file.from : file.to;
 					return (
 						<figure key={side.version}>
-							{f ? (
+							{f && isImage(f) ? (
 								<img src={`${fileUrl(side, file.path)}?raw=1`} alt={`${file.path} in v${side.version}`} />
+							) : f ? (
+								<div className="change-none">Not an image in this version</div>
 							) : (
 								<div className="change-none">Not in this version</div>
 							)}

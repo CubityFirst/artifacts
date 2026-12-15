@@ -377,7 +377,8 @@ async function findFile(env: Env, artifactId: string, version: number, path: str
  *
  * It doesn't report the scroll that applying a received position causes, so the frames don't echo each other (a
  * shorter page clamps the position, and echoing that back would pull the longer one up). Only that one position is
- * skipped, so the reader's own scrolling right afterwards still gets through. Before the page goes away (a link
+ * skipped, so the reader's own scrolling right afterwards still gets through. It does answer with where it ended up
+ * ("at"), which the dashboard stores without passing on. Before the page goes away (a link
  * followed inside the frame), it says so, so the dashboard doesn't keep counting on a page that may not answer.
  */
 export function compareScript(env: Env): string {
@@ -390,7 +391,7 @@ export function compareScript(env: Env): string {
 		`addEventListener("message",(e)=>{const d=e.data;`,
 		`if(e.source!==P||e.origin!==O||!d||d.artifactsCompare!=="scrollTo")return;`,
 		`const x=scrollX,y=scrollY;scrollTo({left:+d.x||0,top:+d.y||0,behavior:"instant"});`,
-		`if(scrollX!==x||scrollY!==y)applied={x:scrollX,y:scrollY}});`,
+		`if(scrollX!==x||scrollY!==y)applied={x:scrollX,y:scrollY};tell("at")});`,
 		`addEventListener("pagehide",()=>tell("leave"));`,
 		`tell("ready")`,
 	].join("");
