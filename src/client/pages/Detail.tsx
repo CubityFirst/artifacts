@@ -12,6 +12,7 @@ import {
 	timeAgo,
 	type Visibility,
 } from "../api.ts";
+import { useStorage } from "../App.tsx";
 import { ConfirmDialog, CopyButton, Icon, kindIcon, useToast } from "../components.tsx";
 import { Link, navigate, useLocation } from "../router.tsx";
 import { VisibilityBadge } from "./Gallery.tsx";
@@ -32,6 +33,7 @@ export function DetailPage({ id }: { id: string }) {
 	const frameWrap = useRef<HTMLDivElement>(null);
 	const toast = useToast();
 	const panel = usePanel();
+	const { refresh: refreshStorage } = useStorage();
 
 	// Only the most recently started fetch may update the page, so a slow, older response can't overwrite a newer one.
 	const fetchSeq = useRef(0);
@@ -84,6 +86,8 @@ export function DetailPage({ id }: { id: string }) {
 					? `Deleted ${what}, freeing ${formatBytes(res.freed_bytes)}`
 					: `Deleted ${what}. No space freed: other versions use the same files`,
 		);
+		// Keep the sidebar's storage meter in step with the space just freed.
+		if (res.freed_bytes > 0) refreshStorage();
 		// Read the live URL, not this render's: the user may have moved on (or changed version) while the delete ran.
 		if (location.pathname !== `/a/${id}`) return;
 		const shown = Number(new URLSearchParams(location.search).get("v") || 0) || undefined;
@@ -947,8 +951,8 @@ function PruneDialog({
 	let what: string;
 	if (single !== null) what = `v${single} is deleted for good, along with its preview links.`;
 	else if (count === 0) what = `Nothing to delete: there are no versions older than ${kept}.`;
-	else if (estimate && count === 1) what = `v${estimate.versions[0]} is deleted for good. Only ${kept} stay.`;
-	else if (estimate) what = `${count} versions, v${estimate.versions[0]} and everything before it, are deleted for good. Only ${kept} stay.`;
+	else if (estimate && count === 1) what = `v${estimate.versions[0]} is deleted for good. Only ${kept} ${keep === 1 ? "stays" : "stay"}.`;
+	else if (estimate) what = `${count} versions, v${estimate.versions[0]} and everything before it, are deleted for good. Only ${kept} ${keep === 1 ? "stays" : "stay"}.`;
 	else if (estimateFailed) what = "Couldn't load which versions this would delete, so nothing can be deleted yet. Close this and try again.";
 	else what = `Every version except ${kept} is deleted for good.`;
 	const nothingToDo = count === 0 || (single === null && estimateFailed);
