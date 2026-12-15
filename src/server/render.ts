@@ -145,12 +145,53 @@ pre code.hljs{background:none;padding:0}
 	);
 }
 
-/** Viewer page for a media/binary entry file, referencing the raw file by relative URL. */
 function humanSize(n: number): string {
 	if (n < 1024) return `${n} B`;
 	if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
 	return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
+
+/**
+ * Largest file the code/text/data viewers will render. The caller checks this against the stored size before
+ * reading the body, because rendering holds several copies at once: the decoded string (up to 2 bytes per
+ * character), its HTML-escaped form (up to 6x for a file full of quotes), the page around it and the UTF-8 bytes of
+ * the response. At 2 MB that comes to about 30 MB at worst, well below the Worker's 128 MB memory limit, where the
+ * 50 MB file limit would not. It also matches the browser side: highlight.js freezes the tab well before a file this
+ * size, and the CSV table already falls back at 2 million characters. Raw and Download stream any size.
+ */
+export const MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Largest Markdown file rendered as formatted text; bigger ones (up to MAX_PREVIEW_BYTES) show their source in the
+ * code view. marked's token tree is far bigger than the text: measured at 100-180x the source for files made of
+ * short lines, list items, paragraphs or table rows, so 2 MB of "- a" lines needs over 300 MB. 256 KB keeps that
+ * worst case near 46 MB, and real documents this long are rare.
+ */
+export const MAX_MARKDOWN_BYTES = 256 * 1024;
+
+/** Stand-in for the text viewers when a file is over MAX_PREVIEW_BYTES: same file bar, nothing read from storage. */
+export function renderTooLarge(title: string, path: string, size: number, rawHref: string): string {
+	const raw = escapeHtml(rawHref);
+	const css = `
+main{min-height:calc(100vh - 46px);display:grid;place-items:center;padding:24px}
+.file{text-align:center;display:grid;justify-items:center;gap:8px;width:min(420px,100%);padding:32px 28px;border:1px solid var(--line);border-radius:18px;background:var(--card)}
+.file .ficon{display:grid;place-items:center;width:52px;height:52px;border-radius:14px;background:var(--code);color:var(--muted);margin-bottom:4px}
+.file h1{font-size:18px;margin:0;overflow-wrap:anywhere}.file p{margin:0;color:var(--muted);font-size:14px;text-wrap:pretty}
+.file .actions{display:flex;gap:8px;margin-top:10px}
+.file .actions a{display:inline-flex;align-items:center;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:600;border:1px solid var(--line);color:var(--fg)}
+.file .actions a.primary{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+`;
+	const svg = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg>`;
+	return page(
+		title,
+		BAR_CSS + css,
+		`${fileBar(path, rawHref)}<main><div class="file"><div class="ficon">${svg}</div><h1>${escapeHtml(path.split("/").pop()!)}</h1>
+<p>${humanSize(size)}</p><p>This file is too large to preview here (the limit is ${humanSize(MAX_PREVIEW_BYTES)}). Open it as plain text or download it.</p>
+<div class="actions"><a href="${raw}">Open raw</a><a class="primary" href="${raw}&amp;download=1" download>Download</a></div></div></main>`,
+	);
+}
+
+/** Viewer page for a media/binary entry file, referencing the raw file by relative URL. */
 
 export function renderMedia(
 	title: string,

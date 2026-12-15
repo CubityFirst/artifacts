@@ -228,7 +228,8 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 			title: "Edit artifact file",
 			description:
 				"Exact find-and-replace in one text file, creating a new version. Each old_str must match exactly once " +
-				"(add context to make it unique). Edits apply in order, all or nothing.",
+				"(add context to make it unique). Edits apply in order, all or nothing. " +
+				`Files up to ${LIMITS.maxEditBytes / 1024 / 1024} MB; replace bigger ones with update_artifact.`,
 			inputSchema: {
 				id: z.string(),
 				path: z.string(),
