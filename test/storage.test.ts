@@ -112,12 +112,31 @@ describe("the storage limit error", () => {
 		expect(err).toMatchObject({ status: 413 });
 		const message = (err as Error).message;
 		expect(message).toContain("uses 1.5 KB of its 2.1 KB, counting old versions and trash");
-		// The shortfall itself, so two rounded figures can't look like enough.
-		expect(message).toContain("needs at least 353 B more than the 647 B still free");
+		// What has to be freed, so two rounded figures can't look like enough.
+		expect(message).toContain("this change adds at least 1000 B, so free at least 353 B before trying again");
 		expect(message).toContain("keep counting until they are deleted for good");
 		expect(message).toContain("delete artifacts you no longer need and then empty the trash");
 		// Nothing is in the trash, so it doesn't point there as if that would help.
 		expect(message).not.toContain("/trash");
+	});
+
+	it("counts the overage of an account already over its limit in what has to be freed", async () => {
+		const user = await newUser();
+		await createArtifact(withLimit("0"), user.id, { files: [{ path: "a.txt", content: text(1500) }] });
+		// The limit is lowered below what the account already holds: 0.000001 GB is 1073.7 bytes.
+		const err = await createArtifact(withLimit("0.000001"), user.id, { files: [{ path: "b.txt", content: text(100, "b") }] }).catch(
+			(e: unknown) => e,
+		);
+		expect((err as Error).message).toContain("this change adds at least 100 B, so free at least 527 B before trying again");
+	});
+
+	it("rounds so that each \"at least\" stays true", async () => {
+		const user = await newUser();
+		// 0.00001 GB is 10737.4 bytes. Adding 21437 bytes (20.9 KB) means freeing 10700 bytes (10.4 KB).
+		const err = await createArtifact(withLimit("0.00001"), user.id, { files: [{ path: "a.txt", content: text(21437) }] }).catch(
+			(e: unknown) => e,
+		);
+		expect((err as Error).message).toContain("this change adds at least 20 KB, so free at least 11 KB before trying again");
 	});
 
 	it("points at the trash when emptying it would free space", async () => {
@@ -156,5 +175,11 @@ describe("formatStorage", () => {
 		expect(formatStorage(1024 * 1024 - 1)).toBe("1 MB");
 		expect(formatStorage(GB - 1)).toBe("1 GB");
 		expect(formatStorage(9.96 * 1024)).toBe("10 KB");
+		// Rounded to the nearest, 10.4 KB would read as "10 KB"; a minimum to free rounds up instead.
+		expect(formatStorage(10700)).toBe("10 KB");
+		expect(formatStorage(10700, "up")).toBe("11 KB");
+		expect(formatStorage(1023.1 * 1024, "up")).toBe("1 MB");
+		expect(formatStorage(21437, "down")).toBe("20 KB");
+		expect(formatStorage(9.99 * 1024, "down")).toBe("9.9 KB");
 	});
 });

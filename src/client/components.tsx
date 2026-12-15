@@ -461,24 +461,28 @@ export function storageLevel(usage: StorageUsage): StorageLevel | null {
 
 /**
  * Used storage against the limit, with trash as its own lighter segment so it's clear how much emptying it would
- * free. Only for accounts with a limit.
+ * free. Only for accounts with a limit. `decorative` hides it from screen readers where text beside it already
+ * says the same, so they don't hear the figures twice.
  */
-export function StorageMeter({ usage, limit }: { usage: StorageUsage; limit: number }) {
+export function StorageMeter({ usage, limit, decorative }: { usage: StorageUsage; limit: number; decorative?: boolean }) {
 	// Over the limit, the bar is all used, still split between live and trash in proportion.
 	const scale = Math.max(limit, usage.used_bytes);
 	const pct = (n: number) => `${(n / scale) * 100}%`;
 	const used = Math.min(usage.used_bytes / limit, 1);
 	const level = storageLevel(usage);
+	const className = `storage-meter storage-${level === "over" ? "full" : (level ?? "ok")}`;
+	const a11y = decorative
+		? { "aria-hidden": true }
+		: {
+				role: "meter",
+				"aria-label": "Storage used",
+				"aria-valuemin": 0,
+				"aria-valuemax": 100,
+				"aria-valuenow": Math.round(used * 100),
+				"aria-valuetext": `${formatStorage(usage.used_bytes)} of ${formatStorage(limit)} used`,
+			};
 	return (
-		<div
-			className={`storage-meter storage-${level === "over" ? "full" : (level ?? "ok")}`}
-			role="meter"
-			aria-label="Storage used"
-			aria-valuemin={0}
-			aria-valuemax={100}
-			aria-valuenow={Math.round(used * 100)}
-			aria-valuetext={`${formatStorage(usage.used_bytes)} of ${formatStorage(limit)} used`}
-		>
+		<div className={className} {...a11y}>
 			<span className="storage-meter-live" style={{ width: pct(usage.live_bytes) }} />
 			<span className="storage-meter-trash" style={{ width: pct(usage.trash_bytes) }} />
 		</div>

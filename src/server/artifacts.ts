@@ -355,13 +355,17 @@ async function knownBlobs(env: Env, artifactId: string): Promise<Set<string>> {
 	return new Set(results.map((r) => r.sha256));
 }
 
-/** "10 GB", "9.8 GB", "512 KB": base 1024, matching how STORAGE_LIMIT_GB is counted. */
-export function formatStorage(bytes: number): string {
+/**
+ * "10 GB", "9.8 GB", "512 KB": base 1024, matching how STORAGE_LIMIT_GB is counted. `direction` keeps an
+ * "at least" true: round a minimum to free up and a lower bound down.
+ */
+export function formatStorage(bytes: number, direction: "nearest" | "up" | "down" = "nearest"): string {
 	const units = ["B", "KB", "MB", "GB", "TB"];
 	let n = bytes;
 	let i = 0;
+	const to = direction === "up" ? Math.ceil : direction === "down" ? Math.floor : Math.round;
 	// One decimal below 10 ("9.8 GB"), whole numbers otherwise ("120 MB", "512 B"); never "10.0".
-	const round = (x: number, unit: number) => (unit === 0 || x >= 10 ? Math.round(x) : Math.round(x * 10) / 10);
+	const round = (x: number, unit: number) => (unit === 0 || x >= 10 ? to(x) : to(x * 10) / 10);
 	// Move up a unit when rounding would reach 1024 too, so it's "1 MB", never "1024 KB".
 	while (i < units.length - 1 && round(n, i) >= 1024) {
 		n /= 1024;
@@ -379,13 +383,13 @@ export function formatStorage(bytes: number): string {
 async function quotaError(env: Env, userId: string, needed: number) {
 	const usage = await storageUsage(env, userId);
 	const limit = usage.limit_bytes ?? 0;
-	// Whole bytes: a fractional STORAGE_LIMIT_GB gives a fractional limit, and the shortfall must not round to 0.
-	const free = Math.max(Math.floor(limit - usage.used_bytes), 0);
-	// The shortfall, not "needs X with Y free": rounded, those two can read the same.
-	const short = needed - free;
+	// What has to be freed, not "needs X with Y free": rounded, those two can read the same, and an account already
+	// over its limit (after the limit is lowered) has to free its overage too. Whole bytes, since a fractional
+	// STORAGE_LIMIT_GB gives a fractional limit and the amount must not round down to 0.
+	const short = Math.ceil(usage.used_bytes + needed - limit);
 	const fit =
 		short > 0
-			? `this change needs at least ${formatStorage(short)} more than the ${formatStorage(free)} still free. `
+			? `this change adds at least ${formatStorage(needed, "down")}, so free at least ${formatStorage(short, "up")} before trying again. `
 			: // The usage read happens after the limit check, so space may have been freed in between.
 				"this change didn't fit when it was checked, but space has been freed since, so try again. ";
 	const trash =

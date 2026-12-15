@@ -223,7 +223,7 @@ function SidebarStorage({ usage }: { usage: StorageUsage }) {
 					{limit === null ? `${formatStorage(usage.used_bytes)} used` : `${formatStorage(usage.used_bytes)} of ${formatStorage(limit)}`}
 				</span>
 			</span>
-			{limit === null ? null : <StorageMeter usage={usage} limit={limit} />}
+			{limit === null ? null : <StorageMeter usage={usage} limit={limit} decorative />}
 		</Link>
 	);
 }
@@ -251,11 +251,17 @@ function useStorageUsage(pathname: string) {
 	}, []);
 	useEffect(refresh, [pathname, refresh]);
 	useEffect(() => {
-		const onFocus = () => {
+		// Switching tabs only fires visibilitychange; coming back from another app while the tab stayed visible only
+		// fires focus.
+		const onVisible = () => {
 			if (document.visibilityState === "visible") refresh();
 		};
-		document.addEventListener("visibilitychange", onFocus);
-		return () => document.removeEventListener("visibilitychange", onFocus);
+		document.addEventListener("visibilitychange", onVisible);
+		window.addEventListener("focus", refresh);
+		return () => {
+			document.removeEventListener("visibilitychange", onVisible);
+			window.removeEventListener("focus", refresh);
+		};
 	}, [refresh]);
 	return useMemo(() => ({ usage, failed, refresh }), [usage, failed, refresh]);
 }
