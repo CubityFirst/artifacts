@@ -33,6 +33,14 @@ const RETRY_AFTER_MS = 60 * 60 * 1000;
 const LEASE_MS = 3 * 60 * 1000;
 /** A capture gives up after this, well inside its lease, so it never writes once another capture may own the artifact. */
 const CAPTURE_TIMEOUT_MS = 90 * 1000;
+/**
+ * Work started with waitUntil only gets about 30 s after the response, so captures started by a request share
+ * this budget. One that runs out is put back for the cron, which has minutes, without counting as a failure.
+ */
+const REQUEST_BUDGET_MS = 25_000;
+/** Time kept back from a deadline for the D1 and R2 writes after the screenshot, and the least worth starting with. */
+const CLEANUP_RESERVE_MS = 3_000;
+const MIN_CAPTURE_MS = 5_000;
 /** After Browser Rendering says it's busy or out of quota, leave the artifact alone this long. */
 const BUSY_BACKOFF_MS = 15 * 60 * 1000;
 /** The signed URL Browser Rendering opens. Short: it only has to last one page load. */
@@ -117,7 +125,11 @@ export async function captureThumbnail(
 	capture: Capture = browserCapture,
 	now = Date.now(),
 	retries = 1,
+	/** When the caller's time runs out (waitUntil); captures started by the cron have none. */
+	deadline = Number.POSITIVE_INFINITY,
 ): Promise<CaptureResult> {
+	const timeoutMs = Math.min(CAPTURE_TIMEOUT_MS, deadline - Date.now() - CLEANUP_RESERVE_MS);
+	if (timeoutMs < MIN_CAPTURE_MS) return "skipped";
 	// `now` decides eligibility (tests move it forward); the lease always runs from the real clock, so a capture late
 	// in a long cron batch still gets its full lease. Its value also identifies this capture in the writes below.
 	const lease = Math.max(now, Date.now()) + LEASE_MS;
@@ -131,10 +143,15 @@ export async function captureThumbnail(
 	const key = thumbKey(art.id, version, lease);
 	let bytes: Uint8Array;
 	try {
-		bytes = await withTimeout(capture(env, art, version), CAPTURE_TIMEOUT_MS);
+		bytes = await withTimeout(capture(env, art, version), timeoutMs);
 		if (!isWebp(bytes)) throw new Error("the screenshot isn't a WebP image");
 		if (bytes.byteLength > MAX_BYTES) throw new Error(`the screenshot is too large (${bytes.byteLength} bytes)`);
 	} catch (err) {
+		if (err instanceof OutOfTime && timeoutMs < CAPTURE_TIMEOUT_MS) {
+			// The request's budget ran out, not the capture's: leave it to the cron, which isn't in a hurry.
+			await release(env, art.id, lease);
+			return "skipped";
+		}
 		if (err instanceof CaptureUnavailable) {
 			// Not the artifact's fault, so no failure is counted; the lease just runs longer, so gallery visits don't
 			// keep asking a browser that has already said no.
@@ -161,19 +178,30 @@ export async function captureThumbnail(
 	// Only keep it if this capture still holds the artifact and the picture still shows what the owner has: no newer
 	// version, and not trashed, deleted or re-shared (any of which bumps the share epoch, and the capture may have
 	// photographed the "link expired" page).
-	const committed = await env.DB.prepare(
-		`UPDATE artifacts SET thumb_version = ?1, thumb_key = ?5, thumb_lease = NULL, thumb_failed_version = NULL,
-		   thumb_failures = 0, thumb_failed_at = NULL
-		 WHERE id = ?2 AND current_version = ?1 AND share_epoch = ?3 AND deleted_at IS NULL AND thumb_lease = ?4`,
-	)
-		.bind(version, art.id, art.share_epoch, lease, key)
-		.run();
+	let committed: D1Result;
+	try {
+		committed = await env.DB.prepare(
+			`UPDATE artifacts SET thumb_version = ?1, thumb_key = ?5, thumb_lease = NULL, thumb_failed_version = NULL,
+			   thumb_failures = 0, thumb_failed_at = NULL
+			 WHERE id = ?2 AND current_version = ?1 AND share_epoch = ?3 AND deleted_at IS NULL AND thumb_lease = ?4`,
+		)
+			.bind(version, art.id, art.share_epoch, lease, key)
+			.run();
+	} catch (err) {
+		// The write may or may not have landed; keep the object only if D1 points at it.
+		const row = await env.DB.prepare(`SELECT thumb_key FROM artifacts WHERE id = ?`).bind(art.id).first<{ thumb_key: string | null }>();
+		if (row?.thumb_key !== key) await env.FILES.delete(key);
+		await release(env, art.id, lease);
+		throw err;
+	}
 	if (!committed.meta.changes) {
 		// The key is this capture's alone, so removing it can't touch another capture's picture. It also covers an
 		// artifact hard-deleted while this ran, whose prefix delete may have missed this object.
 		await env.FILES.delete(key);
 		await release(env, art.id, lease);
-		return retries > 0 ? captureThumbnail(env, artifactId, capture, Math.max(now, Date.now()), retries - 1) : "skipped";
+		return retries > 0
+			? captureThumbnail(env, artifactId, capture, Math.max(now, Date.now()), retries - 1, deadline)
+			: "skipped";
 	}
 	// Holding the lease, nothing else committed since the claim, so art.thumb_key is the picture this one replaces.
 	if (art.thumb_key !== null && art.thumb_key !== key) await env.FILES.delete(art.thumb_key);
@@ -185,10 +213,12 @@ async function release(env: Env, artifactId: string, lease: number, until: numbe
 	await env.DB.prepare(`UPDATE artifacts SET thumb_lease = ? WHERE id = ? AND thumb_lease = ?`).bind(until, artifactId, lease).run();
 }
 
+class OutOfTime extends Error {}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const timeout = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => reject(new Error(`the capture took longer than ${ms / 1000} s`)), ms);
+		timer = setTimeout(() => reject(new OutOfTime(`the capture took longer than ${Math.round(ms / 1000)} s`)), ms);
 	});
 	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -196,7 +226,8 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 /** Captures in the background after a publish or new version. Errors are logged, never surfaced to the caller. */
 export function scheduleThumbnail(env: Env, ctx: ExecutionContext, art: ArtifactRow, capture?: Capture): void {
 	if (!thumbnailsEnabled(env) || !wantsCapture(art)) return;
-	ctx.waitUntil(runQuietly(() => captureThumbnail(env, art.id, capture)));
+	const deadline = Date.now() + REQUEST_BUDGET_MS;
+	ctx.waitUntil(runQuietly(() => captureThumbnail(env, art.id, capture, Date.now(), 1, deadline)));
 }
 
 /** Gallery lists: capture a few of the listed artifacts that have no picture yet, in the background. */
@@ -205,10 +236,12 @@ export function scheduleMissing(env: Env, ctx: ExecutionContext, arts: ArtifactR
 	const now = Date.now();
 	const ids = arts.filter((a) => wantsCapture(a, now)).slice(0, max).map((a) => a.id);
 	if (!ids.length) return;
+	const deadline = Date.now() + REQUEST_BUDGET_MS;
 	ctx.waitUntil(
 		runQuietly(async () => {
-			// One at a time: Browser Rendering limits concurrent browsers, and these are a courtesy.
-			for (const id of ids) await captureThumbnail(env, id, capture);
+			// One at a time, sharing the request's budget: Browser Rendering limits concurrent browsers, and these are
+			// a courtesy. Whatever doesn't fit is left for the next visit or the cron.
+			for (const id of ids) await captureThumbnail(env, id, capture, Date.now(), 1, deadline);
 		}),
 	);
 }
@@ -231,7 +264,7 @@ export async function backfillThumbnails(
 	opts: { limit?: number; now?: number; capture?: Capture } = {},
 ): Promise<{ stored: number; failed: number; postponed: boolean }> {
 	const out = { stored: 0, failed: 0, postponed: false };
-	if (!thumbnailsEnabled(env) && !opts.capture) return out;
+	if (!thumbnailsEnabled(env)) return out;
 	const now = opts.now ?? Date.now();
 	const { results } = await env.DB.prepare(`SELECT id FROM artifacts WHERE ${WANTS_CAPTURE} ORDER BY updated_at DESC LIMIT ?3`)
 		.bind(now, now - RETRY_AFTER_MS, opts.limit ?? 20)

@@ -29,6 +29,8 @@ import {
 } from "../src/server/thumbnails.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
+/** Tests run with THUMBNAILS off (vite.config.ts); the ones exercising the cron turn it on. */
+const thumbsOn: Env = { ...env, THUMBNAILS: "on" };
 const HOUR = 60 * 60 * 1000;
 
 beforeAll(() => ensureSchema(env.DB));
@@ -204,6 +206,22 @@ describe("capturing", () => {
 		expect(await (await env.FILES.get(after.thumb_key!))!.text()).toContain("call 2");
 	});
 
+	it("puts a capture back, without blaming the artifact, when the request's time runs out", async () => {
+		const user = await newUser();
+		const art = await publish(user.id);
+		const slow = fakeCapture(() => new Promise<Uint8Array>(() => {}));
+		// Not enough time left to start at all.
+		expect(await captureThumbnail(env, art.id, slow.capture, Date.now(), 1, Date.now() + 1000)).toBe("skipped");
+		expect(slow.calls).toHaveLength(0);
+		// Starts, then the budget runs out mid-capture.
+		expect(await captureThumbnail(env, art.id, slow.capture, Date.now(), 1, Date.now() + 8_100)).toBe("skipped");
+		expect(slow.calls).toHaveLength(1);
+		const after = await row(art.id);
+		expect(after.thumb_failures).toBe(0);
+		expect(after.thumb_lease).toBeNull();
+		expect(wantsCapture(after)).toBe(true);
+	}, 15_000);
+
 	it("gives a capture its full lease even late in a long batch", async () => {
 		const user = await newUser();
 		const art = await publish(user.id);
@@ -322,13 +340,13 @@ describe("backfill", () => {
 			if (++n > 1) throw new CaptureUnavailable("429");
 			return webp();
 		});
-		const res = await backfillThumbnails(env, { capture, limit: 2, now });
+		const res = await backfillThumbnails(thumbsOn, { capture, limit: 2, now });
 		expect(res).toEqual({ stored: 1, failed: 0, postponed: true });
 		expect(calls.map((c) => c.id)).toEqual([newer.id, old.id]);
 		expect((await row(newer.id)).thumb_version).toBe(1);
 		expect((await row(old.id)).thumb_version).toBeNull();
 
-		const rest = await backfillThumbnails(env, { capture: fakeCapture().capture, limit: 200, now: now + HOUR });
+		const rest = await backfillThumbnails(thumbsOn, { capture: fakeCapture().capture, limit: 200, now: now + HOUR });
 		expect(rest.postponed).toBe(false);
 		expect((await row(old.id)).thumb_version).toBe(1);
 	});
