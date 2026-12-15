@@ -1,0 +1,56 @@
+# Technical details
+
+## How it fits together
+
+Artifacts runs as one Cloudflare Worker: D1 holds the metadata, R2 holds the file bytes.
+
+| Origin | Serves |
+| --- | --- |
+| `APP_ORIGIN` (`artifacts.cubityfir.st`, dev `http://localhost:5180`) | Dashboard SPA, `/api/*`, `/auth/*` (OIDC), `/mcp` |
+| `CONTENT_ORIGIN` (`artifacts-content.cubityfir.st`, dev `http://127.0.0.1:5180`) | The artifacts themselves |
+
+Artifacts are untrusted HTML/JS, so they live on a separate origin that never sets cookies. Access works like this:
+
+- **Private:** only the owner can open it, through short-lived signed preview URLs (`/t/<token>/…`) that the dashboard issues.
+- **Anyone with link:** `/<slug>/…` is public. The slug is a random 12-character string.
+- **Link + password:** the visitor enters the password, then gets a 12-hour signed `/t/<token>/` link.
+- **Revoking access:** regenerating the link, or changing visibility or the password, bumps a share epoch. That invalidates every outstanding token. An optional expiry turns off public access after a set time.
+
+Every change creates a new version. Files are content-addressed per artifact in R2, so versions share unchanged files. Markdown, code and data get rendered viewers, media gets players, and video/audio support HTTP range requests.
+
+Deleting (from the dashboard or MCP) moves an artifact to **Trash**. Its links stop working at once, and it's hidden everywhere else. From Trash you can restore it, which brings it back private, or delete it forever. The hourly cron deletes anything that has been in trash for 30 days.
+
+**Temporary** artifacts (`temporary` on publish, `--temp` in the CLI) are for one-off hand-offs such as a `.zip`: they are shared by link and expire after 7 days unless `expires_in_days` says otherwise. The link stops working the moment it expires (every request checks `expires_at`); the hourly cron then moves the artifact to Trash, where the usual 30 days apply. Removing the expiry, or turning off "Move the artifact to trash when the link expires", keeps it. A temporary artifact restored from Trash after its expiry stays.
+
+The D1 schema is applied automatically by the Worker on first request (`src/server/db.ts`).
+
+## Sign-in: cubityfir.st (OIDC)
+
+- Authorization Code + PKCE (S256) with `state` and `nonce`, using [`openid-client`](https://github.com/panva/openid-client) configured from the discovery document.
+- id_tokens are verified for RS256 signature (JWKS), `iss`, `aud`, `exp` and `nonce` (`enableNonRepudiationChecks`).
+- Users are keyed on `sub`. Sessions are our own (7 days) and don't depend on the provider's token lifetime.
+- Admin pages are gated on `roles.includes("admin")`.
+- Sign-out deletes the session, then redirects to the provider's `end_session_endpoint` with `id_token_hint`.
+- Server-side OIDC calls go through the `OIDC` service binding to `cubityfirst-auth`. In local dev (`OIDC_TRANSPORT=public`) they use the public issuer instead.
+- An hourly cron deletes local data for identities that `IdentityService.listDeletedUsers` reports.
+- The registered client's redirect URIs live in [`oidc-client.json`](../oidc-client.json). After editing them, run `npm run oidc update`; `npm run oidc show` prints the current registration.
+
+## Upload API
+
+The CLI (`bin/artifacts.mjs`) has no dependencies (Node 22+). Folders keep their relative paths; dotfiles and `node_modules` are skipped. Run `node bin/artifacts.mjs help` for all options.
+
+The endpoints are plain multipart/form-data, so `curl` works too. Authenticate with `Authorization: Bearer art_…`. Each `file` part's filename is its path in the artifact:
+
+| Endpoint | Fields |
+| --- | --- |
+| `POST /v1/artifacts` | `file` (repeatable), `title`, `description`, `entry`, `visibility`, `password`, `model`, `message`, `expires_in_days`, `temporary` |
+| `POST /v1/artifacts/:id` | `file`, `delete` (repeatable), `replace_all`, `title`, `description`, `entry`, `model`, `message` |
+| `GET /v1/me` | Checks a token |
+
+One request can be at most 100 MB (Cloudflare's request limit on Free/Pro plans); the per-file and per-artifact limits match MCP's (50 MB / 200 MB).
+
+## Local secrets
+
+`.dev.vars` (gitignored) holds `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `SESSION_SECRET`, and the client's `OIDC_REGISTRATION_ACCESS_TOKEN` / `OIDC_REGISTRATION_CLIENT_URI`. The registration token is the only way to change the OIDC client, so back it up somewhere safe.
+
+`ARTIFACTS_TOKEN=art_… node scripts/mcp-smoke.mjs` runs end-to-end MCP and content checks against a running instance.
