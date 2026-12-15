@@ -181,6 +181,16 @@ export function DetailPage({ id }: { id: string }) {
 				</div>
 				<div className="detail-actions">
 					{art.url ? <CopyButton value={art.url} label="Copy link" className="btn copy-link" /> : null}
+					{/* A plain link: the content origin answers with an attachment, so the browser downloads it in place. */}
+					<a
+						className="btn btn-zip"
+						href={art.zip_url}
+						aria-label={`Download v${art.viewing_version} (.zip)`}
+						title={`Download v${art.viewing_version} as a .zip (${art.files.length} ${art.files.length === 1 ? "file" : "files"}, ${formatBytes(art.files.reduce((n, f) => n + f.size, 0))})`}
+					>
+						<Icon name="download" size={16} />
+						<span className="btn-label">Download (.zip)</span>
+					</a>
 					<a
 						className="btn btn-open"
 						href={openUrl}

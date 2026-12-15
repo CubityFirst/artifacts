@@ -47,6 +47,8 @@ export interface ArtifactDetail extends Artifact {
 	viewing_version: number;
 	viewing_entry: string;
 	preview_url: string;
+	/** The version being viewed, as a .zip download. Expires with preview_url. */
+	zip_url: string;
 	files: { path: string; content_type: string; size: number }[];
 	versions: Version[];
 	/** Wrong passwords entered on the share link in the last 24 hours (0 unless password-protected). */

@@ -98,6 +98,9 @@ api.get("/artifacts/:id", async (c) => {
 		viewing_version: version,
 		viewing_entry: viewingVersion.entry,
 		preview_url: await previewUrl(c.env, art, version === art.current_version ? 0 : version),
+		// Pinned to the version on screen, even when it is the current one: publishing while the page is open
+		// must not change what the Download button gives you.
+		zip_url: `${await previewUrl(c.env, art, version)}?zip=1`,
 		files: files.map((f) => ({ path: f.path, content_type: f.content_type, size: f.size })),
 		versions,
 		failed_password_attempts_24h: art.visibility === "password" ? await recentFailures(c.env, art.id) : 0,
