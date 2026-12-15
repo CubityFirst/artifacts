@@ -415,8 +415,10 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 				// finite future expiry, including ones past the range Date can represent.
 				const at = new Date(art.expires_at);
 				const when = Number.isNaN(at.getTime()) ? "when it expires" : `at ${at.toISOString()}`;
-				// The link stops at the expiry itself; the move to trash waits for the next hourly sweep.
-				note += ` It is still temporary: its link stops working ${when} and it moves back to trash within the hour after.`;
+				// A new share ends at the expiry itself; the move to trash waits for the next hourly sweep.
+				note +=
+					` It is still temporary: if shared again, the link stops working ${when}, and the next hourly sweep after that ` +
+					"moves it back to trash.";
 			}
 			return { ...serializeArtifact(env, art), note };
 		}),

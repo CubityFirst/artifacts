@@ -375,7 +375,7 @@ describe("MCP trash: list_artifacts trash and restore_artifact", () => {
 		const kept = JSON.parse((await mcp(token, "restore_artifact", { id: pending.id })).text);
 		expect(kept.delete_on_expiry).toBe(true);
 		expect(kept.note).toContain(`stops working at ${new Date(pending.expires_at!).toISOString()}`);
-		expect(kept.note).toContain("moves back to trash within the hour after");
+		expect(kept.note).toContain("next hourly sweep after that moves it back to trash");
 
 		// An expiry past Date's range (the dashboard API accepts any finite future time) must not turn a
 		// successful restore into an error.
