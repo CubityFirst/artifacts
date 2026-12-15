@@ -1,4 +1,5 @@
 import { hashPassword, randomId, sha256Hex, signToken } from "./crypto.ts";
+import { RECOMPUTE_STORED_BYTES } from "./db.ts";
 import {
 	type ArtifactKind,
 	contentTypeFor,
@@ -400,26 +401,53 @@ async function quotaError(env: Env, userId: string, needed: number) {
 	return new ArtifactError(
 		`Storage limit reached: this account uses ${formatStorage(usage.used_bytes)} of its ${formatStorage(limit)}, ` +
 			`counting old versions and trash, and ${fit}${trash}Deleted artifacts keep counting until they are deleted for ` +
-			"good, so to make more room, delete artifacts you no longer need and then empty the trash.",
+			"good, so to make more room, delete old versions (on an artifact's Versions tab) or artifacts you no longer " +
+			"need, and then empty the trash.",
 		413,
 	);
 }
 
 const WRITE_LOCK_MS = 15 * 60 * 1000;
 
+/**
+ * Before blobs are deleted, the lock must have at least this long left. Checking and deleting aren't atomic, so a
+ * lock that expires in between could let another request decide to reuse a blob that is about to go.
+ */
+const BLOB_DELETE_MARGIN_MS = 60 * 1000;
+
 /** Held while one request changes an artifact's files. */
 interface WriteLock {
-	/** Whether this request still holds the lock (it expires if the request outlives WRITE_LOCK_MS). */
-	held(): Promise<boolean>;
+	/**
+	 * Whether this request still holds the lock, with at least `marginMs` to spare. It expires if the request
+	 * outlives WRITE_LOCK_MS, and another request may then take it.
+	 */
+	held(marginMs?: number): Promise<boolean>;
+	/**
+	 * Statements to wrap a D1 batch in: the first fails the whole batch (write_lock_lost) unless this request still
+	 * holds the lock when the batch runs; the second clears the guard row again.
+	 */
+	fence(): [D1PreparedStatement, D1PreparedStatement];
 }
+
+/** A batch fenced with WriteLock.fence() failed because the lock had expired and might belong to someone else. */
+function lockLost(err: unknown) {
+	return String(err).includes("write_lock_lost");
+}
+
+const LOCK_LOST_MESSAGE = "This change took too long and another change to the artifact started; try again";
 
 /**
  * Runs `fn` as the only file-changing update of this artifact; a second one gets a 409 straight away.
  *
  * An upload writes its blobs before its version is committed and removes them again if that fails. Blob keys
  * are the content's hash, so two uploads of the same new bytes share a key: without the lock, one that fails
- * could delete the blob the other is about to commit. The lock is a row with an expiry, so a request that
- * dies frees it. Check ownership before calling: otherwise anyone could hold up someone else's artifact.
+ * could delete the blob the other is about to commit. Deleting old versions has the same problem from the other
+ * side: a blob it removes may be one a concurrent upload or restore skipped writing because a version already had
+ * it. So every path that commits a version from existing blobs, or removes blobs, runs under this lock. The lock
+ * is a row with an expiry, so a request that dies frees it. Because it can expire under a slow request, the D1
+ * transactions that commit a version or delete versions re-check it inside the transaction (`fence`), and blob
+ * deletes re-check it first (`held`). Check ownership before calling: otherwise anyone could hold up someone
+ * else's artifact.
  */
 async function withWriteLock<T>(env: Env, artifactId: string, fn: (lock: WriteLock) => Promise<T>): Promise<T> {
 	const holder = randomId(16);
@@ -435,10 +463,17 @@ async function withWriteLock<T>(env: Env, artifactId: string, fn: (lock: WriteLo
 		throw new ArtifactError("Another change to this artifact is in progress; try again in a moment", 409);
 	}
 	const lock: WriteLock = {
-		held: async () =>
+		held: async (marginMs = 0) =>
 			!!(await env.DB.prepare(`SELECT 1 FROM artifact_write_locks WHERE artifact_id = ? AND holder = ? AND expires_at > ?`)
-				.bind(artifactId, holder, Date.now())
+				.bind(artifactId, holder, Date.now() + marginMs)
 				.first()),
+		fence: () => [
+			env.DB.prepare(
+				`INSERT INTO write_lock_guard (held)
+				 SELECT EXISTS (SELECT 1 FROM artifact_write_locks WHERE artifact_id = ? AND holder = ? AND expires_at > ?)`,
+			).bind(artifactId, holder, Date.now()),
+			env.DB.prepare(`DELETE FROM write_lock_guard`),
+		],
 	};
 	try {
 		return await fn(lock);
@@ -451,22 +486,24 @@ async function withWriteLock<T>(env: Env, artifactId: string, fn: (lock: WriteLo
 }
 
 /**
- * Deletes blobs written for a version that was never committed, skipping any a version refers to. Needs the
- * artifact's write lock: while it is held, no other upload can be between writing a blob and committing it.
- * If the lock has been lost, the blobs are left where they are rather than risk deleting one in use.
+ * Deletes blobs no version needs: ones written for a version that was never committed, or ones only deleted
+ * versions used. Any blob a version still refers to is skipped. Needs the artifact's write lock: while it is held,
+ * no other request can be between choosing to reuse or write a blob and committing a version that uses it. If the
+ * lock has been lost, the blobs are left where they are rather than risk deleting one in use; an unused blob
+ * wastes space but breaks nothing.
  */
 async function discardBlobs(env: Env, artifactId: string, shas: string[], lock: WriteLock) {
 	if (!shas.length) return;
 	try {
-		if (!(await lock.held())) {
-			console.warn(`Lost the write lock on artifact ${artifactId}; leaving ${shas.length} uncommitted file(s) in storage`);
+		if (!(await lock.held(BLOB_DELETE_MARGIN_MS))) {
+			console.warn(`The write lock on artifact ${artifactId} is lost or nearly expired; leaving ${shas.length} unused file(s) in storage`);
 			return;
 		}
 		const referenced = await knownBlobs(env, artifactId);
 		const keys = shas.filter((sha) => !referenced.has(sha)).map((sha) => blobKey(artifactId, sha));
 		for (let i = 0; i < keys.length; i += 1000) await env.FILES.delete(keys.slice(i, i + 1000));
 	} catch (err) {
-		console.error(`Cleaning up uncommitted files of artifact ${artifactId} failed:`, err);
+		console.error(`Cleaning up unused files of artifact ${artifactId} failed:`, err);
 	}
 }
 
@@ -550,11 +587,17 @@ async function writeVersion(
 	around: { before?: D1PreparedStatement[]; after?: D1PreparedStatement[] },
 	/** Whose storage this version counts against, and how many bytes it adds. */
 	quota: { userId: string; newBytes: number },
+	/** The artifact's write lock, for any version but the first of a new artifact (whose id nobody else knows yet). */
+	lock?: WriteLock,
 ) {
 	const limit = storageLimit(env);
 	const metered = quota.newBytes > 0 && limit !== Number.POSITIVE_INFINITY;
+	const [fence, unfence] = lock?.fence() ?? [];
 	// D1 runs a batch as one transaction, so the version is all-or-nothing.
 	const statements = [
+		// The files this version reuses rather than writes were chosen while holding the lock. If it has expired since,
+		// a delete may have removed some of them, so the version must not commit.
+		...(fence ? [fence] : []),
 		// The storage limit is checked here, inside the transaction, so parallel uploads can't each pass on a stale
 		// reading of the account's usage. storage_guard's CHECK fails the whole batch if this version doesn't fit.
 		...(metered
@@ -577,10 +620,12 @@ async function writeVersion(
 		),
 		...(around.after ?? []),
 		...(metered ? [env.DB.prepare(`DELETE FROM storage_guard`)] : []),
+		...(unfence ? [unfence] : []),
 	];
 	try {
 		await env.DB.batch(statements);
 	} catch (err) {
+		if (lockLost(err)) throw new ArtifactError(LOCK_LOST_MESSAGE, 409);
 		if (String(err).includes("CHECK constraint failed")) throw await quotaError(env, quota.userId, quota.newBytes);
 		if (String(err).includes("UNIQUE") || String(err).includes("PRIMARY KEY")) {
 			throw new ArtifactError("The artifact was changed concurrently; fetch it again and retry", 409);
@@ -723,7 +768,7 @@ export async function updateArtifact(env: Env, userId: string, id: string, input
 				if (!merged.delete(path) && !input.replace_all) throw new ArtifactError(`Cannot delete "${path}": no such file`);
 			}
 			for (const f of stored.files) merged.set(f.path, f);
-			return await commitVersion(env, current, [...merged.values()], input, stored.newBytes);
+			return await commitVersion(env, current, [...merged.values()], input, lock, stored.newBytes);
 		} catch (err) {
 			await discardBlobs(env, id, created, lock);
 			throw err;
@@ -736,6 +781,8 @@ async function commitVersion(
 	art: ArtifactRow,
 	files: StoredFile[],
 	input: { entry?: string; title?: string; description?: string; message?: string; source?: string; model?: string },
+	/** The artifact's write lock, which the caller holds. The version only commits if it is still held. */
+	lock: WriteLock,
 	/** Bytes of files this version adds that the artifact did not hold before. */
 	newBytes = 0,
 ): Promise<ArtifactRow> {
@@ -764,6 +811,7 @@ async function commitVersion(
 			],
 		},
 		{ userId: art.user_id, newBytes },
+		lock,
 	);
 	return (await env.DB.prepare(`SELECT * FROM artifacts WHERE id = ?`).bind(art.id).first<ArtifactRow>())!;
 }
@@ -820,7 +868,7 @@ export async function editArtifactFile(
 			);
 			const next = files.map((f) => (f.path === target ? stored.files[0]! : f));
 			const note = { message: meta.message ?? `Edited ${target}`, source: meta.source, model: meta.model };
-			return await commitVersion(env, art, next, note, stored.newBytes);
+			return await commitVersion(env, art, next, note, lock, stored.newBytes);
 		} catch (err) {
 			await discardBlobs(env, id, created, lock);
 			throw err;
@@ -836,17 +884,128 @@ export async function restoreVersion(
 	version: number,
 	meta: { message?: string; source?: string; model?: string } = {},
 ): Promise<ArtifactRow> {
+	await getOwnedArtifact(env, userId, id);
+	// Under the lock, so the old version can't be deleted (with its blobs) between reading its files and
+	// committing a new version that points at them.
+	return withWriteLock(env, id, async (lock) => {
+		const art = await getOwnedArtifact(env, userId, id);
+		const v = await env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
+			.bind(id, version)
+			.first<VersionRow>();
+		if (!v) throw new ArtifactError(`Version ${version} not found`, 404);
+		const files = await listFiles(env, id, version);
+		const note = { model: meta.model, entry: v.entry, message: meta.message || `Restored version ${version}`, source: meta.source ?? "dashboard" };
+		return commitVersion(env, art, files, note, lock);
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Deleting old versions
+
+/**
+ * Either one old version, or everything but the newest `keep` versions. `expect` is the list the user confirmed (from
+ * the estimate): if a new version has landed since, "keep N" now covers different versions, and the delete is refused
+ * rather than removing one the user never saw in the confirmation.
+ */
+export type PruneTarget = { version: number } | { keep: number; expect?: number[] };
+
+export interface PruneResult {
+	/** Versions deleted (or, for an estimate, that would be), newest first. */
+	versions: number[];
+	/** Bytes of storage freed: files that no remaining version uses. */
+	freed_bytes: number;
+}
+
+/** Which versions a prune removes. Never the current one, which is always the newest. */
+async function versionsToPrune(env: Env, art: ArtifactRow, target: PruneTarget): Promise<number[]> {
+	const { results } = await env.DB.prepare(`SELECT version FROM artifact_versions WHERE artifact_id = ? ORDER BY version DESC`)
+		.bind(art.id)
+		.all<{ version: number }>();
+	const versions = results.map((r) => r.version);
+	if ("version" in target) {
+		if (!Number.isInteger(target.version)) throw new ArtifactError("version must be a whole number");
+		if (!versions.includes(target.version)) throw new ArtifactError(`Version ${target.version} not found`, 404);
+		if (target.version === art.current_version) {
+			throw new ArtifactError("The current version can't be deleted. Restore another version first, then delete this one.");
+		}
+		return [target.version];
+	}
+	if (!Number.isInteger(target.keep) || target.keep < 1) throw new ArtifactError("keep must be a whole number of at least 1");
+	return versions.slice(target.keep).filter((v) => v !== art.current_version);
+}
+
+/**
+ * Blobs (sha256 and size) that only the given versions use, so deleting those versions frees them. A JSON list
+ * keeps this one bound parameter however many versions there are.
+ */
+async function blobsOnlyIn(env: Env, artifactId: string, versions: number[]): Promise<{ sha256: string; size: number }[]> {
+	if (!versions.length) return [];
+	const { results } = await env.DB.prepare(
+		`SELECT d.sha256, d.size FROM (
+		   SELECT sha256, MAX(size) AS size FROM artifact_files
+		   WHERE artifact_id = ?1 AND version IN (SELECT value FROM json_each(?2)) GROUP BY sha256
+		 ) d
+		 WHERE NOT EXISTS (
+		   SELECT 1 FROM artifact_files k
+		   WHERE k.artifact_id = ?1 AND k.sha256 = d.sha256 AND k.version NOT IN (SELECT value FROM json_each(?2))
+		 )`,
+	)
+		.bind(artifactId, JSON.stringify(versions))
+		.all<{ sha256: string; size: number }>();
+	return results;
+}
+
+/** What `pruneVersions` would delete and free, without changing anything. A preview for the confirmation. */
+export async function estimatePrune(env: Env, userId: string, id: string, target: PruneTarget): Promise<PruneResult> {
 	const art = await getOwnedArtifact(env, userId, id);
-	const v = await env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
-		.bind(id, version)
-		.first<VersionRow>();
-	if (!v) throw new ArtifactError(`Version ${version} not found`, 404);
-	const files = await listFiles(env, id, version);
-	return commitVersion(env, art, files, {
-		model: meta.model,
-		entry: v.entry,
-		message: meta.message || `Restored version ${version}`,
-		source: meta.source ?? "dashboard",
+	const versions = await versionsToPrune(env, art, target);
+	const freed = await blobsOnlyIn(env, id, versions);
+	return { versions, freed_bytes: freed.reduce((n, b) => n + b.size, 0) };
+}
+
+/**
+ * Deletes old versions for good, to free storage. The current version is never deleted. Their rows go first, in
+ * one transaction with the artifact's recomputed stored_bytes; then the blobs no remaining version uses. All of it
+ * under the write lock, so no upload or restore can commit a version pointing at a blob this deletes. Preview
+ * links to a deleted version, and restoring it, then fail with "not found".
+ */
+export async function pruneVersions(env: Env, userId: string, id: string, target: PruneTarget): Promise<PruneResult> {
+	await getOwnedArtifact(env, userId, id);
+	return withWriteLock(env, id, async (lock) => {
+		const art = await getOwnedArtifact(env, userId, id);
+		const versions = await versionsToPrune(env, art, target);
+		if ("expect" in target && target.expect && JSON.stringify(target.expect) !== JSON.stringify(versions)) {
+			throw new ArtifactError("The version history changed since you looked. Check what will be deleted and confirm again.", 409);
+		}
+		if (!versions.length) return { versions, freed_bytes: 0 };
+		const freed = await blobsOnlyIn(env, id, versions);
+		const list = JSON.stringify(versions);
+		// The current_version check is a second guard: whatever the list says, the current version stays.
+		const doomed = `artifact_id = ?1 AND version IN (SELECT value FROM json_each(?2))
+		  AND version <> (SELECT current_version FROM artifacts WHERE id = ?1)`;
+		// Fenced: if this request's lock has expired, another may already have chosen to reuse a blob this would free,
+		// and recomputing stored_bytes underneath it would undercount.
+		const [fence, unfence] = lock.fence();
+		try {
+			await env.DB.batch([
+				fence,
+				env.DB.prepare(`DELETE FROM artifact_files WHERE ${doomed}`).bind(id, list),
+				env.DB.prepare(`DELETE FROM artifact_versions WHERE ${doomed}`).bind(id, list),
+				env.DB.prepare(RECOMPUTE_STORED_BYTES).bind(id),
+				unfence,
+			]);
+		} catch (err) {
+			if (lockLost(err)) throw new ArtifactError(LOCK_LOST_MESSAGE, 409);
+			throw err;
+		}
+		// discardBlobs checks again which blobs a version still uses, so a stale `freed` list can't delete one in use.
+		await discardBlobs(
+			env,
+			id,
+			freed.map((b) => b.sha256),
+			lock,
+		);
+		return { versions, freed_bytes: freed.reduce((n, b) => n + b.size, 0) };
 	});
 }
 

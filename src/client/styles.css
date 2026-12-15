@@ -1464,7 +1464,7 @@ textarea.input {
 /* Always there (touch has no hover), but quiet so a long history doesn't read as a column of buttons. */
 .version-restore {
 	flex: none;
-	margin-right: 6px;
+	margin-right: 2px;
 	border-color: transparent;
 	background: transparent;
 	box-shadow: none;
@@ -1475,6 +1475,24 @@ textarea.input {
 	border-color: var(--line-strong);
 	background: var(--surface);
 	color: var(--fg);
+}
+.version-delete {
+	width: 28px;
+	height: 28px;
+	margin-right: 6px;
+}
+.version-delete:hover,
+.version-delete:focus-visible {
+	background: var(--danger-soft);
+	color: var(--danger);
+}
+.keep-latest {
+	flex-wrap: wrap;
+	font-size: 13px;
+}
+.keep-latest .input {
+	width: 64px;
+	height: 28px;
 }
 .version-n {
 	font: 600 12px var(--mono);
@@ -1860,6 +1878,12 @@ textarea.input {
 .dialog-body {
 	color: var(--fg-2);
 	margin-bottom: 20px;
+}
+.dialog-body p {
+	margin: 0 0 8px;
+}
+.dialog-body p:last-child {
+	margin-bottom: 0;
 }
 .dialog-body code.strike {
 	text-decoration: line-through;

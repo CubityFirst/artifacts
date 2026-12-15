@@ -6,6 +6,8 @@ import {
 	formatBytes,
 	formatDate,
 	KIND_LABEL,
+	type PruneResult,
+	type PruneTarget,
 	sourceLabel,
 	timeAgo,
 	type Visibility,
@@ -26,6 +28,7 @@ export function DetailPage({ id }: { id: string }) {
 	const [confirmDelete, setConfirmDelete] = useState(false);
 	const [frameKey, setFrameKey] = useState(0);
 	const [restoring, setRestoring] = useState<number | null>(null);
+	const [pruning, setPruning] = useState<PruneTarget | null>(null);
 	const frameWrap = useRef<HTMLDivElement>(null);
 	const toast = useToast();
 	const panel = usePanel();
@@ -68,6 +71,30 @@ export function DetailPage({ id }: { id: string }) {
 			toast(err instanceof Error ? err.message : "Couldn't restore this version", "error");
 		} finally {
 			setRestoring(null);
+		}
+	};
+
+	const afterPrune = async (res: PruneResult) => {
+		setPruning(null);
+		const what = res.versions.length === 1 ? `v${res.versions[0]}` : `${res.versions.length} old versions`;
+		toast(
+			!res.versions.length
+				? "Nothing to delete"
+				: res.freed_bytes > 0
+					? `Deleted ${what}, freeing ${formatBytes(res.freed_bytes)}`
+					: `Deleted ${what}. No space freed: other versions use the same files`,
+		);
+		// Read the live URL, not this render's: the user may have moved on (or changed version) while the delete ran.
+		if (location.pathname !== `/a/${id}`) return;
+		const shown = Number(new URLSearchParams(location.search).get("v") || 0) || undefined;
+		// The version on screen is gone: show the latest. Changing the URL reloads the page's data.
+		if (shown && res.versions.includes(shown)) return navigate(`/a/${id}`, { replace: true });
+		const n = ++fetchSeq.current;
+		try {
+			const next = await api.get(id, shown);
+			if (location.pathname === `/a/${id}` && n === fetchSeq.current) setArt(next);
+		} catch {
+			// The delete went through; the page keeps showing the old list until the next reload.
 		}
 	};
 
@@ -298,7 +325,9 @@ export function DetailPage({ id }: { id: string }) {
 						{panel.shown === "details" ? (
 							<DetailsPanel art={art} onSaved={reload} onDelete={() => setConfirmDelete(true)} />
 						) : null}
-						{panel.shown === "versions" ? <VersionsPanel art={art} restoring={restoring} onRestore={restore} /> : null}
+						{panel.shown === "versions" ? (
+							<VersionsPanel art={art} restoring={restoring} onRestore={restore} onPrune={setPruning} />
+						) : null}
 						{panel.shown === "files" ? <FilesPanel art={art} /> : null}
 					</div>
 				</aside>
@@ -317,6 +346,7 @@ export function DetailPage({ id }: { id: string }) {
 					navigate("/");
 				}}
 			/>
+			<PruneDialog art={art} target={pruning} onClose={() => setPruning(null)} onDone={afterPrune} />
 		</div>
 	);
 }
@@ -772,46 +802,187 @@ function VersionsPanel({
 	art,
 	restoring,
 	onRestore,
+	onPrune,
 }: {
 	art: ArtifactDetail;
 	restoring: number | null;
 	onRestore: (version: number) => void;
+	/** Asks to delete versions; the page confirms first. */
+	onPrune: (target: PruneTarget) => void;
 }) {
+	const older = art.versions.length - 1;
+	const [keep, setKeep] = useState("1");
+	const keepN = Number(keep);
+	const keepValid = Number.isInteger(keepN) && keepN >= 1 && keepN <= older;
 	return (
-		<ol className="versions">
-			{art.versions.map((v) => {
-				const current = v.version === art.version;
-				const viewing = v.version === art.viewing_version;
-				return (
-					<li key={v.version} aria-current={viewing ? "true" : undefined}>
-						<Link href={current ? `/a/${art.id}` : `/a/${art.id}?v=${v.version}`} className="version">
-							<span className="version-n">v{v.version}</span>
-							<span className="version-text">
-								<strong>{v.message || "Updated"}</strong>
-								<span className="muted version-meta">
-									<span title={formatDate(v.created_at)}>{timeAgo(v.created_at)}</span>
-									{v.source ? <span>{sourceLabel(v.source)}</span> : null}
-									{v.model ? <span>{v.model}</span> : null}
+		<div className="stack">
+			<ol className="versions">
+				{art.versions.map((v) => {
+					const current = v.version === art.version;
+					const viewing = v.version === art.viewing_version;
+					return (
+						<li key={v.version} aria-current={viewing ? "true" : undefined}>
+							<Link href={current ? `/a/${art.id}` : `/a/${art.id}?v=${v.version}`} className="version">
+								<span className="version-n">v{v.version}</span>
+								<span className="version-text">
+									<strong>{v.message || "Updated"}</strong>
+									<span className="muted version-meta">
+										<span title={formatDate(v.created_at)}>{timeAgo(v.created_at)}</span>
+										{v.source ? <span>{sourceLabel(v.source)}</span> : null}
+										{v.model ? <span>{v.model}</span> : null}
+									</span>
 								</span>
-							</span>
-							{current ? <span className="pill">Current</span> : null}
-						</Link>
-						{current ? null : (
-							<button
-								type="button"
-								className="btn btn-sm version-restore"
-								aria-label={`Restore v${v.version}`}
-								title={`Publish v${v.version} again as v${art.version + 1}`}
-								disabled={restoring !== null}
-								onClick={() => onRestore(v.version)}
-							>
-								{restoring === v.version ? "Restoring…" : "Restore"}
-							</button>
-						)}
-					</li>
-				);
-			})}
-		</ol>
+								{current ? <span className="pill">Current</span> : null}
+							</Link>
+							{current ? null : (
+								<>
+									<button
+										type="button"
+										className="btn btn-sm version-restore"
+										aria-label={`Restore v${v.version}`}
+										title={`Publish v${v.version} again as v${art.version + 1}`}
+										disabled={restoring !== null}
+										onClick={() => onRestore(v.version)}
+									>
+										{restoring === v.version ? "Restoring…" : "Restore"}
+									</button>
+									<button
+										type="button"
+										className="icon-btn version-delete"
+										aria-label={`Delete v${v.version}`}
+										title={`Delete v${v.version} to free space`}
+										disabled={restoring !== null}
+										onClick={() => onPrune({ version: v.version })}
+									>
+										<Icon name="trash" size={15} />
+									</button>
+								</>
+							)}
+						</li>
+					);
+				})}
+			</ol>
+			{older > 0 ? (
+				<div className="subtle-section">
+					<p className="muted">
+						Old versions count toward your storage. Deleting them frees the space their files take, unless another version
+						uses the same files. The current version is always kept.
+					</p>
+					<form
+						className="row keep-latest"
+						onSubmit={(e) => {
+							e.preventDefault();
+							if (keepValid) onPrune({ keep: keepN });
+						}}
+					>
+						<label htmlFor="keep-latest">Keep the latest</label>
+						<input
+							id="keep-latest"
+							type="number"
+							className="input"
+							inputMode="numeric"
+							min={1}
+							max={older}
+							step={1}
+							value={keep}
+							onChange={(e) => setKeep(e.target.value)}
+						/>
+						<span>{keepN === 1 ? "version" : "versions"}</span>
+						<button type="submit" className="btn btn-sm btn-danger-ghost" disabled={!keepValid || restoring !== null}>
+							Delete the rest
+						</button>
+					</form>
+				</div>
+			) : null}
+		</div>
+	);
+}
+
+/**
+ * Confirms deleting versions. They don't go to Trash, so it says exactly what goes and how much space that frees,
+ * using the server's estimate.
+ */
+function PruneDialog({
+	art,
+	target,
+	onClose,
+	onDone,
+}: {
+	art: ArtifactDetail;
+	target: PruneTarget | null;
+	onClose: () => void;
+	onDone: (res: PruneResult) => Promise<void>;
+}) {
+	const toast = useToast();
+	const [estimate, setEstimate] = useState<PruneResult | null>(null);
+	const [estimateFailed, setEstimateFailed] = useState(false);
+	// Bumped to fetch the estimate again, e.g. after the server says the history changed.
+	const [round, setRound] = useState(0);
+	useEffect(() => {
+		setEstimate(null);
+		setEstimateFailed(false);
+		if (!target) return;
+		// Ignore an answer for a dialog that has since closed or changed.
+		let live = true;
+		api.estimatePrune(art.id, target).then(
+			(res) => live && setEstimate(res),
+			() => live && setEstimateFailed(true),
+		);
+		return () => {
+			live = false;
+		};
+	}, [art.id, target, round]);
+
+	const single = target && "version" in target ? target.version : null;
+	const keep = target && "keep" in target ? target.keep : 0;
+	const count = estimate?.versions.length;
+	const kept = keep === 1 ? "the current version" : `the latest ${keep} versions`;
+	const space = estimateFailed
+		? "Couldn't work out how much space this frees."
+		: !estimate
+			? "Working out how much space this frees…"
+			: estimate.freed_bytes > 0
+				? `Frees ${formatBytes(estimate.freed_bytes)}.`
+				: "Frees no space: other versions use the same files.";
+	let what: string;
+	if (single !== null) what = `v${single} is deleted for good, along with its preview links.`;
+	else if (count === 0) what = `Nothing to delete: there are no versions older than ${kept}.`;
+	else if (estimate && count === 1) what = `v${estimate.versions[0]} is deleted for good. Only ${kept} stay.`;
+	else if (estimate) what = `${count} versions, v${estimate.versions[0]} and everything before it, are deleted for good. Only ${kept} stay.`;
+	else what = `Every version except ${kept} is deleted for good.`;
+	return (
+		<ConfirmDialog
+			open={target !== null}
+			title={single !== null ? `Delete v${single} for good?` : `Keep only ${kept}?`}
+			body={
+				<>
+					<p>
+						{what}
+						{count === 0 ? null : " Deleted versions don't go to Trash and can't be restored."}
+					</p>
+					{count === 0 ? null : (
+						<p>
+							<strong>{space}</strong>
+						</p>
+					)}
+				</>
+			}
+			confirmLabel={single !== null ? `Delete v${single}` : count ? `Delete ${count} ${count === 1 ? "version" : "versions"}` : "Delete"}
+			// "Keep N" waits for the estimate, so what gets deleted is exactly the list shown (sent as `expect`).
+			confirmDisabled={count === 0 || (single === null && !estimate && !estimateFailed)}
+			destructive
+			onClose={onClose}
+			onConfirm={async () => {
+				if (!target) return;
+				try {
+					await onDone(await api.prune(art.id, target, estimate?.versions));
+				} catch (err) {
+					toast(err instanceof Error ? err.message : "Couldn't delete", "error");
+					// E.g. a new version landed: show what "keep N" means now before the user confirms again.
+					if (err instanceof ApiError && err.status === 409) setRound((r) => r + 1);
+				}
+			}}
+		/>
 	);
 }
 

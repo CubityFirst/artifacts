@@ -305,6 +305,7 @@ export function ConfirmDialog({
 	body,
 	confirmLabel,
 	destructive,
+	confirmDisabled,
 	onConfirm,
 	onClose,
 }: {
@@ -313,6 +314,8 @@ export function ConfirmDialog({
 	body: ReactNode;
 	confirmLabel: string;
 	destructive?: boolean;
+	/** E.g. when there turns out to be nothing to confirm. */
+	confirmDisabled?: boolean;
 	onConfirm: () => Promise<void> | void;
 	onClose: () => void;
 }) {
@@ -347,7 +350,7 @@ export function ConfirmDialog({
 					type="button"
 					className={destructive ? "btn btn-danger" : "btn btn-primary"}
 					ref={confirmRef}
-					disabled={busy}
+					disabled={busy || confirmDisabled}
 					onClick={async () => {
 						setBusy(true);
 						try {

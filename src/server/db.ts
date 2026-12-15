@@ -17,6 +17,9 @@ export const STORED_BYTES_BACKFILL = `UPDATE artifacts SET stored_bytes = (
 	)
 )`;
 
+/** STORED_BYTES_BACKFILL for one artifact (bind its id), e.g. after some of its versions were deleted. */
+export const RECOMPUTE_STORED_BYTES = `${STORED_BYTES_BACKFILL} WHERE id = ?`;
+
 /**
  * Ends every link a visitor has already unlocked with a password. Links issued before this migration don't
  * carry the marker that ties them to the share's expiry, so they are revoked once; visitors enter the password again.
@@ -171,6 +174,10 @@ const MIGRATIONS: string[][] = [
 		`ALTER TABLE artifacts ADD COLUMN thumb_failed_at INTEGER`,
 		`ALTER TABLE artifacts ADD COLUMN thumb_key TEXT`,
 	],
+	// Always empty, like storage_guard: an insert here is how a transaction checks that its request still holds the
+	// artifact's write lock (WriteLock.fence in artifacts.ts). Old versions can now be deleted, so a request whose lock
+	// expired mustn't commit a version pointing at files that a delete removed in the meantime.
+	[`CREATE TABLE IF NOT EXISTS write_lock_guard (held INTEGER NOT NULL, CONSTRAINT write_lock_lost CHECK (held = 1))`],
 ];
 
 let ready: Promise<void> | undefined;

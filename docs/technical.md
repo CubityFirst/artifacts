@@ -58,6 +58,27 @@ A lease column (`thumb_lease`, 3 minutes from when the capture starts) keeps two
 
 **Local dev.** `THUMBNAILS` is `"off"` in development, because a remote browser can't reach the dev content origin (`http://127.0.0.1:5180`) and screenshots cost browser time. With it off, the gallery shows live sandboxed previews, as it did before thumbnails. Tests also run with it off and pass in their own capture function.
 
+## Old versions and storage
+
+Each artifact stores a file once, at `a/<artifactId>/<sha256>`, however many versions use it. The per-account limit (`STORAGE_LIMIT_GB`) adds up every artifact's `stored_bytes`: each distinct file across all of its versions, trash included. So old versions take up space until they're deleted.
+
+On an artifact's **Versions** tab you can delete one old version, or keep only the latest N. The current version can't be deleted. Deleted versions don't go to Trash. Before you confirm, the dialog shows how much space the delete frees: the files that no remaining version uses.
+
+| Endpoint (dashboard session) | Does |
+| --- | --- |
+| `GET /api/artifacts/:id/versions/delete-estimate?version=N` or `?keep=N` | Returns `{ versions, freed_bytes }`. Changes nothing. |
+| `DELETE /api/artifacts/:id/versions/:version` | Deletes one old version |
+| `POST /api/artifacts/:id/versions/prune` `{ keep, expect? }` | Deletes all but the newest `keep` versions. `expect` is the list the user confirmed: if a new version has landed since, "keep N" covers other versions, so the request gets a 409 instead. |
+
+`pruneVersions` in `src/server/artifacts.ts` works like this:
+
+- It holds the artifact's write lock (`withWriteLock`), the same lock uploads and edits hold. An upload doesn't rewrite a blob the artifact already has, so without the lock it could commit a version that points at a blob the delete is removing. Restoring a version takes the lock too, because it reuses that version's blobs.
+- The lock is a lease that expires after 15 minutes, so a slow request can lose it to another. Every D1 transaction that commits a version or deletes versions starts with a fence (`WriteLock.fence`), an insert into the always-empty `write_lock_guard` table. Its `write_lock_lost` CHECK fails the whole transaction (a 409) unless the request still holds the lock. Blob deletes check first that the lock has at least a minute left.
+- One D1 transaction deletes the version and file rows and recomputes `stored_bytes` (`RECOMPUTE_STORED_BYTES`, the migration backfill for a single artifact). Only after that commits does it delete from R2 the blobs no remaining version refers to, checking the references again first. If the lock is lost or nearly expired by then, it leaves the blobs where they are: they waste space but break nothing.
+- A preview link to a deleted version (`/t/<token>/` with `v=N`) returns 404, for its entry and every other path. Restoring a deleted version also returns 404. A dashboard URL with `?v=N` for a deleted version shows the current version.
+
+MCP has no tool for this. `tools/list` goes into every client's context on every session. Pruning is occasional housekeeping, and since deleted versions can't be restored, it's better done by a person looking at the confirmation.
+
 ## Sign-in: cubityfir.st (OIDC)
 
 - Authorization Code + PKCE (S256) with `state` and `nonce`, using [`openid-client`](https://github.com/panva/openid-client) configured from the discovery document.
