@@ -8,6 +8,7 @@ import {
 	kindFor,
 	normalizePath as normalizePathUnsafe,
 } from "./mime.ts";
+import { cleanTags, parseTags, pruneTags, TAGS_COLUMN, tagFilter, tagLimitError, tagStatements } from "./tags.ts";
 import { resetPasswordAttempts } from "./throttle.ts";
 import type { ThumbColumns } from "./thumbnails.ts";
 
@@ -55,6 +56,8 @@ export interface ArtifactRow extends ThumbColumns {
 	deleted_at: number | null;
 	/** 1 = temporary: the hourly cron moves it to trash once expires_at passes. Only meaningful with an expiry. */
 	delete_on_expiry: number;
+	/** Tag names as a JSON array; only on rows read with TAGS_COLUMN (tags.ts). */
+	tags_json?: string | null;
 }
 
 /** Days a temporary artifact lives when no expiry is given, and the longest expiry a publish can ask for. */
@@ -123,7 +126,7 @@ export function blobKey(artifactId: string, sha256: string) {
 
 /** A live (not trashed) artifact of this user; trashed ones are "not found" to every read, edit and sharing path. */
 export async function getOwnedArtifact(env: Env, userId: string, id: string): Promise<ArtifactRow> {
-	const row = await env.DB.prepare(`SELECT * FROM artifacts WHERE id = ? AND user_id = ? AND deleted_at IS NULL`)
+	const row = await env.DB.prepare(`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE id = ? AND user_id = ? AND deleted_at IS NULL`)
 		.bind(id, userId)
 		.first<ArtifactRow>();
 	if (!row) throw new ArtifactError(`Artifact ${id} not found`, 404);
@@ -152,6 +155,8 @@ export interface ListQuery {
 	q?: string;
 	kind?: string;
 	visibility?: string;
+	/** Only artifacts with this tag (any case). */
+	tag?: string;
 	sort?: "updated" | "created" | "title" | "size";
 	limit?: number;
 	offset?: number;
@@ -173,6 +178,13 @@ export async function listArtifacts(env: Env, userId: string, query: ListQuery) 
 		where.push("visibility = ?");
 		params.push(query.visibility);
 	}
+	const tag = tagFilter(query.tag);
+	if (tag !== undefined) {
+		where.push(
+			"id IN (SELECT x.artifact_id FROM artifact_tags x JOIN tags t ON t.id = x.tag_id WHERE t.user_id = ? AND t.name = ? COLLATE NOCASE)",
+		);
+		params.push(userId, tag);
+	}
 	const order = {
 		updated: "updated_at DESC",
 		created: "created_at DESC",
@@ -183,7 +195,7 @@ export async function listArtifacts(env: Env, userId: string, query: ListQuery) 
 	const offset = Math.max(query.offset ?? 0, 0);
 	const sqlWhere = where.join(" AND ");
 	const [rows, total] = await Promise.all([
-		env.DB.prepare(`SELECT * FROM artifacts WHERE ${sqlWhere} ORDER BY ${order} LIMIT ? OFFSET ?`)
+		env.DB.prepare(`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE ${sqlWhere} ORDER BY ${order} LIMIT ? OFFSET ?`)
 			.bind(...params, limit, offset)
 			.all<ArtifactRow>(),
 		env.DB.prepare(`SELECT COUNT(*) AS n FROM artifacts WHERE ${sqlWhere}`)
@@ -626,6 +638,8 @@ async function writeVersion(
 		await env.DB.batch(statements);
 	} catch (err) {
 		if (lockLost(err)) throw new ArtifactError(LOCK_LOST_MESSAGE, 409);
+		const tagErr = tagLimitError(err);
+		if (tagErr) throw tagErr;
 		if (String(err).includes("CHECK constraint failed")) throw await quotaError(env, quota.userId, quota.newBytes);
 		if (String(err).includes("UNIQUE") || String(err).includes("PRIMARY KEY")) {
 			throw new ArtifactError("The artifact was changed concurrently; fetch it again and retry", 409);
@@ -648,6 +662,8 @@ export interface CreateInput {
 	expires_in_days?: number;
 	/** Move the artifact to trash when it expires. Defaults the expiry to 7 days and visibility to "link". */
 	temporary?: boolean;
+	/** Tag names; existing tags are reused, matching case-insensitively. */
+	tags?: string[];
 }
 
 function expiryFromDays(days: number | undefined, temporary: boolean | undefined, now: number): number | null {
@@ -664,6 +680,7 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 	const visibility = input.visibility ?? (input.temporary ? "link" : "private");
 	const id = randomId(12);
 	const password = visibility === "password" ? checkPassword(input.password) : null;
+	const tags = input.tags === undefined ? [] : cleanTags(input.tags);
 	const budget = await storageBudget(env, userId);
 	try {
 		const { files, newBytes } = await storeFiles(env, id, input.files, new Set(), budget);
@@ -708,7 +725,7 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 			1,
 			files,
 			{ entry: entry.path, kind, message: input.message ?? "Created", source, model, size, now },
-			{ before: [insert] },
+			{ before: [insert], after: tags.length ? tagStatements(env.DB, userId, [id], { set: tags }, { includeTrash: true }) : [] },
 			{ userId, newBytes },
 		);
 	} catch (err) {
@@ -716,7 +733,7 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 		await deletePrefix(env, `a/${id}/`).catch((cleanupErr) => console.error(`Cleaning up failed artifact ${id}:`, cleanupErr));
 		throw err;
 	}
-	return (await env.DB.prepare(`SELECT * FROM artifacts WHERE id = ?`).bind(id).first<ArtifactRow>())!;
+	return (await env.DB.prepare(`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE id = ?`).bind(id).first<ArtifactRow>())!;
 }
 
 export interface UpdateInput {
@@ -729,6 +746,8 @@ export interface UpdateInput {
 	message?: string;
 	source?: string;
 	model?: string;
+	/** Replaces the artifact's tags ([] removes them all). Tags alone don't create a version or change updated_at. */
+	tags?: string[];
 }
 
 /** Creates a new version from the current one plus the given changes. */
@@ -736,17 +755,27 @@ export async function updateArtifact(env: Env, userId: string, id: string, input
 	const art = await getOwnedArtifact(env, userId, id);
 	const changesFiles = (input.files?.length ?? 0) > 0 || (input.delete_paths?.length ?? 0) > 0 || input.replace_all;
 	const changesEntry = input.entry !== undefined && normalizePath(input.entry) !== art.entry;
+	const cleanedTags = input.tags === undefined ? undefined : cleanTags(input.tags);
+	// Tag writes skip a trashed artifact exactly when the write they're batched with does, so an artifact trashed
+	// mid-update gets all of the change or none of it.
+	const tagWrites = (includeTrash: boolean) =>
+		cleanedTags === undefined ? [] : tagStatements(env.DB, userId, [id], { set: cleanedTags }, { includeTrash });
 
 	if (!changesFiles && !changesEntry) {
-		// Metadata-only update: no new version.
-		await env.DB.prepare(`UPDATE artifacts SET title = ?, description = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`)
-			.bind(
-				input.title !== undefined ? cleanTitle(input.title, art.title) : art.title,
-				input.description !== undefined ? input.description.slice(0, LIMITS.maxDescription) : art.description,
-				Date.now(),
-				id,
-			)
-			.run();
+		// Metadata-only update: no new version. Retagging alone is filing, not editing, so it leaves updated_at.
+		const touches = input.title !== undefined || input.description !== undefined || input.tags === undefined;
+		const update = env.DB.prepare(`UPDATE artifacts SET title = ?, description = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`).bind(
+			input.title !== undefined ? cleanTitle(input.title, art.title) : art.title,
+			input.description !== undefined ? input.description.slice(0, LIMITS.maxDescription) : art.description,
+			Date.now(),
+			id,
+		);
+		const statements = [...(touches ? [update] : []), ...tagWrites(false)];
+		try {
+			await env.DB.batch(statements);
+		} catch (err) {
+			throw tagLimitError(err) ?? err;
+		}
 		return getOwnedArtifact(env, userId, id);
 	}
 
@@ -768,7 +797,8 @@ export async function updateArtifact(env: Env, userId: string, id: string, input
 				if (!merged.delete(path) && !input.replace_all) throw new ArtifactError(`Cannot delete "${path}": no such file`);
 			}
 			for (const f of stored.files) merged.set(f.path, f);
-			return await commitVersion(env, current, [...merged.values()], input, lock, stored.newBytes);
+			// The version commit doesn't check trash, so neither do its tag writes.
+			return await commitVersion(env, current, [...merged.values()], input, lock, stored.newBytes, tagWrites(true));
 		} catch (err) {
 			await discardBlobs(env, id, created, lock);
 			throw err;
@@ -785,6 +815,8 @@ async function commitVersion(
 	lock: WriteLock,
 	/** Bytes of files this version adds that the artifact did not hold before. */
 	newBytes = 0,
+	/** More writes that commit or fail together with the version, e.g. tag changes. */
+	extra: D1PreparedStatement[] = [],
 ): Promise<ArtifactRow> {
 	const size = checkTotals(files);
 	const entry = resolveEntry(files, input.entry, art.entry);
@@ -808,12 +840,13 @@ async function commitVersion(
 					   file_count = ?, title = ?, description = ?, source = ?, model = ?, updated_at = ?
 					 WHERE id = ? AND current_version = ?`,
 				).bind(version, entry.path, kind, size, newBytes, files.length, title, description, source, model, now, art.id, art.current_version),
+				...extra,
 			],
 		},
 		{ userId: art.user_id, newBytes },
 		lock,
 	);
-	return (await env.DB.prepare(`SELECT * FROM artifacts WHERE id = ?`).bind(art.id).first<ArtifactRow>())!;
+	return (await env.DB.prepare(`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE id = ?`).bind(art.id).first<ArtifactRow>())!;
 }
 
 export interface TextEdit {
@@ -1075,13 +1108,19 @@ export async function setSharing(env: Env, userId: string, id: string, input: Sh
  * so a restore that races the purge wins. Returns whether it deleted anything.
  */
 export async function deleteArtifact(env: Env, artifactId: string, trashedBefore?: number): Promise<boolean> {
-	const res =
+	const { results } =
 		trashedBefore === undefined
-			? await env.DB.prepare(`DELETE FROM artifacts WHERE id = ?`).bind(artifactId).run()
-			: await env.DB.prepare(`DELETE FROM artifacts WHERE id = ? AND deleted_at IS NOT NULL AND deleted_at < ?`)
+			? await env.DB.prepare(`DELETE FROM artifacts WHERE id = ? RETURNING user_id`).bind(artifactId).all<{ user_id: string }>()
+			: await env.DB.prepare(`DELETE FROM artifacts WHERE id = ? AND deleted_at IS NOT NULL AND deleted_at < ? RETURNING user_id`)
 					.bind(artifactId, trashedBefore)
-					.run();
-	if (trashedBefore !== undefined && !res.meta.changes) return false;
+					.all<{ user_id: string }>();
+	if (trashedBefore !== undefined && !results.length) return false;
+	// Tags only this artifact used go with it. Not worth failing the delete over: the next tag write prunes them too.
+	for (const { user_id } of results) {
+		await pruneTags(env.DB, user_id)
+			.run()
+			.catch((err) => console.error(`Pruning unused tags after deleting artifact ${artifactId} failed:`, err));
+	}
 	await deletePrefix(env, `a/${artifactId}/`);
 	return true;
 }
@@ -1153,7 +1192,7 @@ export async function listTrash(env: Env, userId: string, query: { limit?: numbe
 	const offset = Math.max(query.offset ?? 0, 0);
 	const [rows, total] = await Promise.all([
 		env.DB.prepare(
-			`SELECT * FROM artifacts WHERE user_id = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC, id LIMIT ? OFFSET ?`,
+			`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE user_id = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC, id LIMIT ? OFFSET ?`,
 		)
 			.bind(userId, limit, offset)
 			.all<ArtifactRow>(),
@@ -1273,6 +1312,7 @@ export function serializeArtifact(env: Env, art: ArtifactRow) {
 		file_count: art.file_count,
 		source: art.source,
 		model: art.model,
+		tags: parseTags(art.tags_json),
 		created_at: art.created_at,
 		updated_at: art.updated_at,
 		url: publicUrl(env, art),

@@ -17,6 +17,7 @@ node bin/artifacts.mjs login < token.txt                     # or set ARTIFACTS_
 node bin/artifacts.mjs upload ./site -t "Benchmarks" --link  # prints the link
 node bin/artifacts.mjs upload chart.png --to <id> -m "New chart"   # new version
 node bin/artifacts.mjs upload build.zip --temp               # shared link; moves to trash after 7 days
+node bin/artifacts.mjs upload ./site --tag acme-site         # group by project; repeat --tag for more
 ```
 
 ## Development

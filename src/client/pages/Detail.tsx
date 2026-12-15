@@ -8,13 +8,17 @@ import {
 	KIND_LABEL,
 	type PruneResult,
 	type PruneTarget,
+	notifyTagsChanged,
+	onTagsChanged,
 	sourceLabel,
+	tagKey,
 	timeAgo,
 	type Visibility,
 } from "../api.ts";
 import { useStorage } from "../App.tsx";
 import { ConfirmDialog, CopyButton, Icon, kindIcon, useToast } from "../components.tsx";
 import { Link, navigate, useLocation } from "../router.tsx";
+import { TagInput, useTags } from "../tags.tsx";
 import { VisibilityBadge } from "./Gallery.tsx";
 
 type Tab = "share" | "details" | "versions" | "files";
@@ -54,6 +58,9 @@ export function DetailPage({ id }: { id: string }) {
 	useEffect(() => {
 		void reload();
 	}, [reload]);
+
+	// A tag renamed or deleted in the sidebar, or saved below, shows up here without a page load.
+	useEffect(() => onTagsChanged(() => void reload()), [reload]);
 
 	// Restoring publishes the old files as a new version, then shows the latest one.
 	const restore = async (version: number) => {
@@ -347,6 +354,7 @@ export function DetailPage({ id }: { id: string }) {
 				onConfirm={async () => {
 					await api.remove(art.id);
 					toast("Moved to trash");
+					notifyTagsChanged();
 					navigate("/");
 				}}
 			/>
@@ -753,6 +761,7 @@ function DetailsPanel({ art, onSaved, onDelete }: { art: ArtifactDetail; onSaved
 	];
 	return (
 		<div className="stack">
+			<TagsField art={art} />
 			<label className="field">
 				<span className="field-label-row">
 					Description
@@ -798,6 +807,56 @@ function DetailsPanel({ art, onSaved, onDelete }: { art: ArtifactDetail; onSaved
 					<Icon name="trash" size={16} /> Move to trash
 				</button>
 			</div>
+		</div>
+	);
+}
+
+/**
+ * Tags save as soon as one is added or removed. Each save sends only what changed (add these, remove those), not
+ * the whole list, so a stale copy here (a tag renamed in the sidebar meanwhile, or a save still in flight from
+ * before the panel was reopened) can't undo someone else's change. Saves go out one at a time, in order.
+ */
+function TagsField({ art }: { art: ArtifactDetail }) {
+	const all = useTags();
+	const toast = useToast();
+	const [tags, setTags] = useState(art.tags);
+	const local = useRef(art.tags);
+	const queue = useRef<Promise<unknown>>(Promise.resolve());
+	const pending = useRef(0);
+	const show = (next: string[]) => {
+		local.current = next;
+		setTags(next);
+	};
+	// Every fetch brings a new copy (a new array): once nothing of ours is still on its way, show exactly that, so a
+	// change the server refused or reshaped (a merged spelling, say) never lingers here as if it were saved.
+	useEffect(() => {
+		if (pending.current === 0) show(art.tags);
+	}, [art.tags]);
+	const save = (next: string[]) => {
+		const has = (list: string[], name: string) => list.some((t) => tagKey(t) === tagKey(name));
+		const add = next.filter((t) => !has(local.current, t));
+		const remove = local.current.filter((t) => !has(next, t));
+		show(next);
+		if (!add.length && !remove.length) return;
+		pending.current++;
+		queue.current = queue.current.then(async () => {
+			try {
+				await api.bulkTags([art.id], { add, remove });
+			} catch (err) {
+				toast(err instanceof Error ? err.message : "Couldn't save tags", "error");
+			} finally {
+				pending.current--;
+				// Refreshes the sidebar's counts and this page (through its onTagsChanged listener); the new copy then
+				// replaces what's shown above.
+				if (pending.current === 0) notifyTagsChanged();
+			}
+		});
+	};
+	return (
+		<div className="field">
+			<span>Tags</span>
+			<TagInput value={tags} onChange={save} suggestions={all} label="Add a tag" />
+			<p className="hint">Group artifacts by project. Press Enter or type a comma to add one.</p>
 		</div>
 	);
 }

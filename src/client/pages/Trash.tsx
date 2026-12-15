@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, formatBytes, formatDate, KIND_LABEL, timeAgo, type TrashedArtifact } from "../api.ts";
+import { api, formatBytes, formatDate, KIND_LABEL, notifyTagsChanged, timeAgo, type TrashedArtifact } from "../api.ts";
 import { useStorage } from "../App.tsx";
 import { ConfirmDialog, Icon, kindIcon, useToast } from "../components.tsx";
 
@@ -47,6 +47,8 @@ export function TrashPage() {
 			toast(`Restored "${a.title}" as private`);
 			drop(a.id);
 			refreshStorage();
+			// Its tags count again in the sidebar.
+			notifyTagsChanged();
 		} catch (err) {
 			toast(err instanceof Error ? err.message : "Couldn't restore", "error");
 		} finally {
@@ -172,6 +174,7 @@ export function TrashPage() {
 						toast("Deleted forever");
 						drop(forever.id);
 						refreshStorage();
+						notifyTagsChanged();
 					} catch (err) {
 						toast(err instanceof Error ? err.message : "Couldn't delete", "error");
 					}
@@ -196,6 +199,7 @@ export function TrashPage() {
 							remaining = res.remaining;
 							if (remaining === 0 || res.deleted === 0) break;
 						}
+						notifyTagsChanged();
 						if (remaining) toast(`Deleted ${deleted} forever; ${remaining} couldn't be deleted. Try again.`, "error");
 						else toast(`Deleted ${deleted} forever`);
 					} catch (err) {

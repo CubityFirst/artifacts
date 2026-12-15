@@ -26,6 +26,8 @@ An agent can undo its own delete over MCP: `list_artifacts` with `trash: true` l
 
 **Temporary** artifacts (`temporary` on publish, `--temp` in the CLI) are for one-off hand-offs such as a `.zip`: they are shared by link and expire after 7 days unless `expires_in_days` says otherwise. The link stops working the moment it expires (every request checks `expires_at`); the hourly cron then moves the artifact to Trash, where the usual 30 days apply. Removing the expiry, or turning off "Move the artifact to trash when the link expires", keeps it. A temporary artifact restored from Trash after its expiry stays.
 
+**Tags** group artifacts by project. They are labels rather than folders: an artifact can have several, and an agent can set them when it publishes without looking anything up first. `publish_artifact` and `update_artifact` take `tags` (on update the list replaces the old one; `[]` clears it), `list_artifacts` filters by `tag`, and every artifact comes back with its `tags`. Each account has its own tags (`tags`, linked through `artifact_tags`; both cascade when an artifact or the user is deleted). Names match ignoring case (ASCII) after Unicode NFC, so `Acme` and `acme` are one tag, spelled the way it was first created. Limits: 40 characters per name (no commas), 20 tags per artifact, 500 per account. They are checked inside the same D1 transaction as the write, through `tag_guard`, the way `storage_guard` checks the storage limit. A tag exists only while some artifact uses it. Trashed artifacts keep their tags, so a restore brings them back, but they don't count in the sidebar. In the dashboard, the sidebar filters by tag and renames or deletes tags (renaming to an existing name merges the two). The Details panel edits one artifact's tags, and the gallery's selection bar adds or removes tags on many at once. Changing only tags doesn't create a version or move an artifact up in "Recently updated".
+
 Each account has a storage limit (`STORAGE_LIMIT_GB` in `cloudflare.config.ts`, 10 GB by default, `0` for none). It counts every version of every artifact, including the trash: each distinct file once per artifact (`stored_bytes`). The dashboard's sidebar and Settings page show usage from `GET /api/storage` (used, limit, and the live/trash split), with a meter that warns from 80%. An upload that doesn't fit gets a 413 that says how much is used, how much more it needs, and what frees space.
 
 The D1 schema is applied automatically by the Worker on first request (`src/server/db.ts`).
@@ -98,8 +100,8 @@ The endpoints are plain multipart/form-data, so `curl` works too. Authenticate w
 
 | Endpoint | Fields |
 | --- | --- |
-| `POST /v1/artifacts` | `file` (repeatable), `title`, `description`, `entry`, `visibility`, `password`, `model`, `message`, `expires_in_days`, `temporary` |
-| `POST /v1/artifacts/:id` | `file`, `delete` (repeatable), `replace_all`, `title`, `description`, `entry`, `model`, `message` |
+| `POST /v1/artifacts` | `file` (repeatable), `title`, `description`, `entry`, `visibility`, `password`, `model`, `message`, `expires_in_days`, `temporary`, `tag` (repeatable or comma-separated) |
+| `POST /v1/artifacts/:id` | `file`, `delete` (repeatable), `replace_all`, `title`, `description`, `entry`, `model`, `message`, `tag` (replaces the tags; one empty `tag` clears them) |
 | `GET /v1/me` | Checks a token |
 
 One request can be at most 100 MB (Cloudflare's request limit on Free/Pro plans); the per-file and per-artifact limits match MCP's (50 MB / 200 MB).

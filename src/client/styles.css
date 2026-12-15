@@ -417,6 +417,89 @@ textarea.input {
 	background: var(--line);
 	margin: 8px 6px;
 }
+/* Tags under the main nav. The list scrolls on its own so a long one never pushes the account row off screen. */
+.sidebar-tags {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	min-height: 0;
+}
+.sidebar-label {
+	padding: 0 10px;
+	font-size: 11.5px;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--muted);
+}
+.sidebar-tags ul {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: grid;
+	gap: 1px;
+	overflow-y: auto;
+	scrollbar-width: thin;
+}
+.tag-row {
+	position: relative;
+}
+.tag-item {
+	height: 30px;
+	gap: 8px;
+	padding-right: 34px;
+	font-size: 13.5px;
+}
+.tag-item svg {
+	flex: none;
+	color: var(--muted);
+}
+.tag-item[aria-current="true"] {
+	background: var(--accent-soft);
+	color: var(--fg);
+	font-weight: 600;
+}
+.tag-item[aria-current="true"] svg {
+	color: var(--accent);
+}
+.tag-name {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.tag-count {
+	font-size: 11.5px;
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+}
+/* Sits over the count's right edge; shown on hover or focus so the list stays quiet. */
+.tag-edit {
+	position: absolute;
+	top: 2px;
+	right: 2px;
+	width: 26px;
+	height: 26px;
+	opacity: 0;
+}
+.tag-row:hover .tag-edit,
+.tag-edit:focus-visible {
+	opacity: 1;
+}
+.tag-row:hover .tag-count,
+.tag-row:focus-within .tag-count {
+	visibility: hidden;
+}
+@media (hover: none) {
+	.tag-edit {
+		opacity: 1;
+	}
+	.tag-count {
+		visibility: hidden;
+	}
+}
+
 .sidebar-user {
 	margin-top: auto;
 	display: flex;
@@ -621,6 +704,47 @@ textarea.input {
 	border-color: var(--fg);
 	color: var(--bg);
 }
+.toolbar-filters {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	flex: 1;
+}
+.active-tag {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	flex: none;
+	height: 30px;
+	padding: 0 2px 0 10px;
+	border-radius: 999px;
+	background: var(--accent-soft);
+	color: var(--fg);
+	white-space: nowrap;
+}
+.active-tag > svg {
+	color: var(--accent);
+}
+.active-tag strong {
+	display: inline-block;
+	max-width: 16em;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	vertical-align: bottom;
+}
+.active-tag .icon-btn {
+	width: 26px;
+	height: 26px;
+}
+/* The sidebar has the tag list on wide screens; this picker is for the icon rail and phones. */
+.tag-select {
+	display: none;
+	max-width: 14em;
+}
+.collapsed .tag-select {
+	display: block;
+}
 .chip-count {
 	font-size: 11.5px;
 	opacity: 0.65;
@@ -779,6 +903,35 @@ textarea.input {
 	gap: 8px;
 	font-size: 12.5px;
 	flex-wrap: wrap;
+}
+.card-tags {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+	min-width: 0;
+}
+/* Above the card's full-size link so a tag opens its filter, not the artifact. */
+.card-tag {
+	position: relative;
+	z-index: 3;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	padding: 1px 8px;
+	border-radius: 999px;
+	background: var(--surface-2);
+	color: var(--fg-2);
+	font-size: 11.5px;
+	font-weight: 500;
+	text-decoration: none;
+}
+a.card-tag:hover {
+	background: var(--accent-soft);
+	color: var(--fg);
+}
+.card-tag-more {
+	color: var(--muted);
 }
 .card-source {
 	font-size: 12px;
@@ -1377,6 +1530,75 @@ textarea.input {
 .note-temp.note-warn {
 	background: var(--warn-soft);
 	color: var(--warn);
+}
+/* Chips plus a text box, styled as one field. */
+.tag-input {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	min-height: 38px;
+	padding: 5px 8px;
+	border: 1px solid var(--line-strong);
+	border-radius: var(--radius-sm);
+	background: var(--surface);
+	cursor: text;
+}
+.tag-input:focus-within {
+	outline: 2px solid var(--focus);
+	outline-offset: -1px;
+	border-color: transparent;
+}
+.tag-input input {
+	flex: 1;
+	min-width: 8em;
+	height: 26px;
+	border: 0;
+	outline: 0;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+}
+.tag-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	max-width: 100%;
+	height: 26px;
+	padding: 0 2px 0 9px;
+	border-radius: 999px;
+	background: var(--surface-2);
+	border: 1px solid var(--line);
+	font-size: 13px;
+	overflow-wrap: anywhere;
+}
+.tag-chip button {
+	display: grid;
+	place-items: center;
+	width: 20px;
+	height: 20px;
+	border: 0;
+	border-radius: 50%;
+	background: transparent;
+	color: var(--muted);
+	cursor: pointer;
+}
+.tag-chip button:hover {
+	background: var(--sunken);
+	color: var(--fg);
+}
+.tag-remove {
+	display: grid;
+	gap: 6px;
+	max-height: 40vh;
+	overflow-y: auto;
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+.tag-remove legend {
+	margin-bottom: 6px;
+	font-weight: 500;
 }
 .check-row {
 	display: flex;
@@ -2015,6 +2237,9 @@ textarea.input {
 	.collapsed .sidebar-storage + .sidebar-user {
 		margin-top: auto;
 	}
+	.collapsed .sidebar-tags {
+		display: none;
+	}
 	.collapsed .sidebar-user {
 		flex-direction: column;
 		gap: 8px;
@@ -2083,8 +2308,15 @@ textarea.input {
 	}
 	.nav-sep,
 	.sidebar-storage,
-	.sidebar-user-text {
+	.sidebar-user-text,
+	.sidebar-tags {
 		display: none;
+	}
+	.tag-select {
+		display: block;
+	}
+	.toolbar-filters {
+		flex-wrap: wrap;
 	}
 	/* Icon-only on phones, but keep the names for screen readers. */
 	.nav-item span {

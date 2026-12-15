@@ -35,6 +35,8 @@ Options:
       --temp                Temporary hand-off (e.g. a .zip): shared by link, then moved to trash
                             when it expires (default 7 days; set with --expires)
       --expires <days>      The link stops working after this many days
+      --tag <name>          Group by project (repeatable, or comma-separated). With --to it replaces
+                            the artifact's tags; --tag "" removes them all
       --model <id>          Model that made it
   -m, --message <text>      Change note for version history
       --to <id>             Update this artifact instead of creating one
@@ -58,13 +60,14 @@ const FLAGS = {
 	"-m": "message", "--message": "message",
 	"--to": "to",
 	"--delete": "delete",
+	"--tag": "tag",
 	"--expires": "expires",
 	"--server": "server",
 };
 const SWITCHES = { "--link": "link", "--temp": "temp","--replace-all": "replace_all", "--json": "json", "-h": "help", "--help": "help" };
 
 function parseArgs(argv) {
-	const opts = { paths: [], delete: [] };
+	const opts = { paths: [], delete: [], tag: [] };
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
 		if (a === "--") {
@@ -76,7 +79,7 @@ function parseArgs(argv) {
 		if (FLAGS[flag]) {
 			const value = eq > 0 ? a.slice(eq + 1) : argv[++i];
 			if (value === undefined) throw new UsageError(`${flag} needs a value`);
-			if (FLAGS[flag] === "delete") opts.delete.push(value);
+			if (FLAGS[flag] === "delete" || FLAGS[flag] === "tag") opts[FLAGS[flag]].push(value);
 			else opts[FLAGS[flag]] = value;
 		} else if (SWITCHES[a]) opts[SWITCHES[a]] = true;
 		else if (a.startsWith("-") && a.length > 1) throw new UsageError(`Unknown option ${a}`);
@@ -314,6 +317,8 @@ async function upload(opts) {
 	field("entry", opts.entry);
 	field("model", opts.model);
 	field("message", opts.message);
+	// Sent as given; the server splits commas, so `--tag a,b` and `--tag a --tag b` are the same.
+	for (const t of opts.tag) field("tag", t);
 	if (opts.to) {
 		for (const p of opts.delete) field("delete", p);
 		if (opts.replace_all) field("replace_all", "true");
@@ -335,6 +340,7 @@ async function upload(opts) {
 		console.error(
 			`${opts.to ? "Updated" : "Published"} "${art.title}" (${art.id}, v${art.version}, ${art.visibility}): ` +
 				`${files.length} file${files.length === 1 ? "" : "s"}, ${mb(total)}` +
+					(art.tags?.length ? `; tags: ${art.tags.join(", ")}` : "") +
 				(art.expires_at
 					? `; ${art.delete_on_expiry ? "moves to trash" : "link expires"} ${new Date(art.expires_at).toLocaleString()}`
 					: ""),
