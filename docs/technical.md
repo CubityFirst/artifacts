@@ -30,6 +30,8 @@ An agent can undo its own delete over MCP: `list_artifacts` with `trash: true` l
 
 Each account has a storage limit (`STORAGE_LIMIT_GB` in `cloudflare.config.ts`, 10 GB by default, `0` for none). It counts every version of every artifact, including the trash: each distinct file once per artifact (`stored_bytes`). The dashboard's sidebar and Settings page show usage from `GET /api/storage` (used, limit, and the live/trash split), with a meter that warns from 80%. An upload that doesn't fit gets a 413 that says how much is used, how much more it needs, and what frees space.
 
+**Comparing versions** (`/a/:id/compare` in the dashboard) shows two versions with a swipe divider or side by side, plus a list of added, removed and changed files (by sha256) and a line diff of changed text files. The diff runs in the browser (`src/client/diff.ts`, Myers) and is capped: the API won't send a file over 1 MB for diffing, and very different or very long files fall back to a coarser view. The two previews are cross-origin frames, so the dashboard can't read or set their scroll position. Instead, their signed links carry a compare flag, and the content origin appends a small script to web pages and viewers opened that way; the script reports scrolling to the dashboard over `postMessage` and follows the other side's. PDFs, raw media, pages whose own CSP blocks inline scripts, and scrolling inside an element aren't synced; the dashboard says when a side can't be.
+
 The D1 schema is applied automatically by the Worker on first request (`src/server/db.ts`).
 
 ## Gallery thumbnails

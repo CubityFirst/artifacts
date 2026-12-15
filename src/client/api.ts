@@ -80,6 +80,28 @@ export interface ArtifactDetail extends Artifact {
 	failed_password_attempts_24h: number;
 }
 
+export type FileChange = "added" | "removed" | "changed" | "unchanged";
+
+/** One side of a comparison. `preview_url` is pinned to this version and supports scroll sync. */
+export interface CompareSide extends Version {
+	preview_url: string;
+}
+
+export interface Comparison {
+	from: CompareSide;
+	to: CompareSide;
+	files: {
+		path: string;
+		status: FileChange;
+		from: { content_type: string; size: number } | null;
+		to: { content_type: string; size: number } | null;
+		/** Text on every side that has it, so it can be diffed line by line. */
+		text: boolean;
+	}[];
+	/** Larger text files aren't sent for a line diff. */
+	max_diff_bytes: number;
+}
+
 export interface Me {
 	user: {
 		id: string;
@@ -184,6 +206,10 @@ export const api = {
 			delete_on_expiry?: boolean;
 		},
 	) => request<Artifact>("PUT", `/artifacts/${id}/sharing`, body),
+	compare: (id: string, from: number, to: number) =>
+		request<Comparison>("GET", `/artifacts/${id}/compare?from=${from}&to=${to}`),
+	fileText: (id: string, version: number, path: string) =>
+		request<{ text: string }>("GET", `/artifacts/${id}/text?${new URLSearchParams({ version: String(version), path })}`),
 	restore: (id: string, version: number) => request<Artifact>("POST", `/artifacts/${id}/restore`, { version }),
 	/** What deleting one old version (or all but the newest `keep`) would remove and free, without doing it. */
 	estimatePrune: (id: string, target: PruneTarget) =>

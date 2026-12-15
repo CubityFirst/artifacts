@@ -1783,6 +1783,445 @@ a.card-tag:hover {
 	font-variant-numeric: tabular-nums;
 }
 
+/* Compare versions --------------------------------------------------------- */
+
+.versions-compare {
+	justify-self: start;
+}
+.compare-title {
+	font-size: 16px;
+	font-weight: 650;
+}
+.compare-of {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.compare-picks {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+}
+.compare-select {
+	height: 32px;
+	width: 220px;
+	min-width: 0;
+	text-overflow: ellipsis;
+}
+.compare-toolbar {
+	display: flex;
+	align-items: flex-end;
+	gap: 12px;
+	padding-right: 14px;
+	border-bottom: 1px solid var(--line);
+	background: var(--surface);
+}
+.compare-tabs {
+	flex: 1;
+	border-bottom: 0;
+}
+.compare-tools {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding-bottom: 6px;
+}
+.compare-tools .chip {
+	height: 30px;
+}
+.compare-stage {
+	position: relative;
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	padding: 16px;
+	overflow: auto;
+	background: var(--sunken);
+}
+.compare-stage[hidden],
+.compare-changes[hidden] {
+	display: none;
+}
+.compare-stage > .sk-frame {
+	flex: 1;
+}
+.compare-hint {
+	position: absolute;
+	left: 50%;
+	bottom: 24px;
+	z-index: 3;
+	transform: translateX(-50%);
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	max-width: calc(100% - 32px);
+	margin: 0;
+	padding: 6px 12px;
+	border-radius: 999px;
+	background: var(--surface);
+	box-shadow: var(--shadow);
+	color: var(--fg-2);
+	font-size: 12.5px;
+}
+.compare-hint svg {
+	flex: none;
+	color: var(--warn);
+}
+/* Both frames always get the same box, so the two versions lay out at the same width and height. Centered with auto
+   margins, not justify-content: a box wider than the stage then overflows to the right, where it can be scrolled to,
+   instead of past the left edge, where it can't. */
+.compare-view {
+	position: relative;
+	flex: none;
+	width: 100%;
+	height: 100%;
+	margin-inline: auto;
+}
+.compare-swipe.compare-tablet {
+	width: 820px;
+}
+.compare-swipe.compare-phone {
+	width: 390px;
+}
+.compare-side {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+}
+.compare-side.compare-tablet {
+	width: calc(2 * 820px + 12px);
+	grid-template-columns: repeat(2, 820px);
+}
+.compare-side.compare-phone {
+	width: calc(2 * 390px + 12px);
+	grid-template-columns: repeat(2, 390px);
+}
+.compare-pane {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-width: 0;
+	min-height: 0;
+}
+.compare-pane iframe {
+	flex: 1;
+	width: 100%;
+	min-height: 0;
+	border: 0;
+	border-radius: 10px;
+	background: #fff;
+	box-shadow: var(--shadow);
+}
+.compare-label {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	min-width: 0;
+	font-size: 12.5px;
+	white-space: nowrap;
+}
+.compare-label strong {
+	font: 600 12px var(--mono);
+}
+.compare-label .muted {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+/* Swipe: the frames are stacked, and the right one is cut away left of the divider. Clipping also stops it taking
+   clicks and scrolls there, so each side of the divider scrolls the version it shows. */
+/* z-index makes each pane its own layer, painted in order, so nothing in the left pane (its label) shows through
+   the right one. */
+.compare-swipe .compare-pane {
+	position: absolute;
+	inset: 0;
+	z-index: 0;
+}
+.compare-swipe .compare-pane-b {
+	clip-path: inset(0 0 0 var(--split));
+}
+.compare-swipe .compare-label {
+	position: absolute;
+	top: 10px;
+	z-index: 1;
+	padding: 2px 8px;
+	border-radius: 999px;
+	background: var(--surface);
+	box-shadow: var(--shadow-sm);
+	pointer-events: none;
+}
+.compare-swipe .compare-label .muted {
+	display: none;
+}
+.compare-swipe .compare-pane-a .compare-label {
+	left: 10px;
+}
+.compare-swipe .compare-pane-b .compare-label {
+	right: 10px;
+}
+/* Frames would swallow the pointer mid-drag. */
+.compare-view.is-dragging iframe {
+	pointer-events: none;
+}
+.compare-view.is-dragging {
+	cursor: ew-resize;
+	user-select: none;
+}
+/* 44px wide for touch; the visible line is 2px. */
+.swipe-handle {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: var(--split);
+	z-index: 2;
+	width: 44px;
+	margin-left: -22px;
+	display: grid;
+	place-items: center;
+	cursor: ew-resize;
+	touch-action: none;
+	outline: none;
+}
+.swipe-handle::before {
+	content: "";
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: 50%;
+	width: 2px;
+	margin-left: -1px;
+	background: var(--accent);
+	box-shadow: 0 0 0 1px rgb(255 255 255 / 0.55);
+}
+.swipe-knob {
+	position: relative;
+	display: grid;
+	place-items: center;
+	width: 34px;
+	height: 34px;
+	border-radius: 50%;
+	border: 2px solid var(--accent);
+	background: var(--surface);
+	color: var(--fg);
+	box-shadow: var(--shadow);
+}
+.swipe-handle:focus-visible .swipe-knob {
+	outline: 2px solid var(--focus);
+	outline-offset: 2px;
+}
+
+.compare-changes {
+	flex: 1;
+	min-height: 0;
+	display: grid;
+	grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+}
+.change-list {
+	display: grid;
+	align-content: start;
+	gap: 10px;
+	padding: 16px 12px;
+	border-right: 1px solid var(--line);
+	background: var(--surface);
+	overflow: auto;
+}
+.change-summary {
+	display: grid;
+	margin: 0 6px;
+	line-height: 1.4;
+}
+.change-summary .muted {
+	font-size: 12.5px;
+}
+.change-list .note {
+	margin: 0 6px;
+}
+.change-files {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: grid;
+	gap: 2px;
+}
+.change-files li {
+	padding: 0;
+}
+.change-files li > .change-badge {
+	margin-left: 10px;
+}
+.change-file {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-height: 40px;
+	padding: 4px 10px;
+	border: 0;
+	border-radius: var(--radius-sm);
+	background: none;
+	color: var(--muted);
+	text-align: left;
+	cursor: pointer;
+}
+.change-file[aria-current="true"] {
+	background: var(--surface-2);
+	box-shadow: inset 2px 0 0 var(--accent);
+}
+.change-more {
+	justify-self: start;
+	margin-left: 4px;
+}
+.change-badge {
+	flex: none;
+	min-width: 62px;
+	padding: 1px 7px;
+	border-radius: 999px;
+	font-size: 11.5px;
+	font-weight: 600;
+	text-align: center;
+	background: var(--surface-2);
+	color: var(--muted);
+}
+.change-added {
+	background: var(--ok-soft);
+	color: var(--ok);
+}
+.change-removed {
+	background: var(--danger-soft);
+	color: var(--danger);
+}
+.change-changed {
+	background: var(--warn-soft);
+	color: var(--warn);
+}
+.change-detail {
+	min-width: 0;
+	min-height: 0;
+	padding: 16px 20px 32px;
+	overflow: auto;
+}
+.change-head {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 10px;
+}
+.change-path {
+	min-width: 0;
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+.change-counts {
+	font: 600 12.5px var(--mono);
+}
+.diff-plus {
+	color: var(--ok);
+}
+.diff-minus {
+	color: var(--danger);
+}
+.change-open {
+	gap: 6px;
+}
+.change-images {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 16px;
+}
+.change-images figure {
+	display: grid;
+	gap: 6px;
+	margin: 0;
+}
+.change-images img,
+.change-none {
+	width: 100%;
+	max-height: 60vh;
+	object-fit: contain;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-sm);
+	/* A checkerboard shows where an image is transparent. */
+	background: repeating-conic-gradient(var(--surface-2) 0 25%, var(--surface) 0 50%) 0 0 / 16px 16px;
+}
+.change-none {
+	display: grid;
+	place-items: center;
+	min-height: 120px;
+	color: var(--muted);
+	background: var(--surface-2);
+}
+.compare-empty {
+	padding: 48px 16px;
+}
+.diff-wrap {
+	display: grid;
+	gap: 10px;
+	justify-items: start;
+}
+.diff {
+	width: 100%;
+	border-collapse: collapse;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-sm);
+	background: var(--surface);
+	font: 12.5px/1.55 var(--mono);
+	overflow: hidden;
+}
+.diff td {
+	padding: 0 10px;
+	vertical-align: top;
+}
+.diff-n {
+	width: 1%;
+	padding-inline: 8px;
+	color: var(--muted);
+	text-align: right;
+	white-space: nowrap;
+	user-select: none;
+	font-variant-numeric: tabular-nums;
+}
+.diff-text {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.diff-sign {
+	display: inline-block;
+	width: 1.5ch;
+	margin-left: -4px;
+	color: var(--muted);
+	user-select: none;
+}
+.diff-add {
+	background: var(--ok-soft);
+}
+.diff-add .diff-sign {
+	color: var(--ok);
+}
+.diff-del {
+	background: var(--danger-soft);
+}
+.diff-del .diff-sign {
+	color: var(--danger);
+}
+.diff-gap td {
+	padding: 0;
+	background: var(--surface-2);
+}
+.diff-gap button {
+	width: 100%;
+	padding: 4px 10px;
+	border: 0;
+	background: none;
+	color: var(--muted);
+	font: 12px var(--font);
+	text-align: left;
+	cursor: pointer;
+}
+.diff-gap button:hover {
+	color: var(--fg);
+	background: var(--sunken);
+}
+
 /* Settings ----------------------------------------------------------------- */
 
 .section {
@@ -2464,5 +2903,55 @@ a.card-tag:hover {
 	}
 	.trash-actions {
 		justify-content: flex-start;
+	}
+	/* Compare on a phone: version pickers get their own row, frames fill the width, the diff sits under its list. */
+	.compare-bar {
+		flex-wrap: wrap;
+	}
+	.compare-picks {
+		order: 3;
+		flex: 1 0 100%;
+		padding-left: 4px;
+	}
+	.compare-select {
+		flex: 1;
+		width: auto;
+	}
+	.compare-toolbar {
+		flex-wrap: wrap;
+		padding-right: 10px;
+	}
+	.compare-tools {
+		flex-wrap: wrap;
+		padding-left: 12px;
+	}
+	.compare-devices {
+		display: none;
+	}
+	.compare-stage {
+		padding: 8px;
+	}
+	.compare-view.compare-swipe,
+	.compare-view.compare-side {
+		width: 100%;
+	}
+	.compare-view.compare-side {
+		grid-template-columns: minmax(0, 1fr);
+		grid-template-rows: repeat(2, minmax(0, 1fr));
+	}
+	.compare-changes {
+		display: block;
+		overflow: auto;
+	}
+	.change-list {
+		border-right: 0;
+		border-bottom: 1px solid var(--line);
+	}
+	.change-detail {
+		padding: 16px 12px 32px;
+		overflow: visible;
+	}
+	.change-images {
+		grid-template-columns: minmax(0, 1fr);
 	}
 }
