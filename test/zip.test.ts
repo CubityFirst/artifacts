@@ -433,6 +433,8 @@ describe("who can download the zip", () => {
 		const location = new URL(viaZip.headers.get("location")!);
 		expect(location.search).toBe("?zip=1");
 		expect((await download(location.pathname + location.search)).files.map((f) => f.path)).toEqual(["b.txt", "index.html"]);
+		// Only at the root, as for every other link: on a file, ?zip means nothing.
+		expect(await (await content(`/${art.slug}/b.txt?zip=1`)).text()).toContain(`action="/${art.slug}/"`);
 
 		await env.DB.prepare(`UPDATE artifacts SET expires_at = ? WHERE id = ?`).bind(Date.now() - 1000, art.id).run();
 		await expectSameAccess(base, 410);

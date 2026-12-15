@@ -72,7 +72,7 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 	}
 	if (art.visibility === "password") {
 		// A zip link carries through the password form, so the archive downloads once the password is in.
-		const then = url.searchParams.has("zip") ? "?zip=1" : "";
+		const then = url.searchParams.has("zip") && rest(segments, 2) === "" ? "?zip=1" : "";
 		const action = `/${slug}/${then}`;
 		if (request.method === "POST") {
 			const form = await request.formData().catch(() => null);
@@ -192,16 +192,6 @@ async function serveFile(
 					? "media"
 					: null;
 		if (viewer) {
-			// Text viewers offer the whole artifact next to the single file, when there is more than that one file.
-			const fileCount =
-				version === art.current_version
-					? art.file_count
-					: ((
-							await env.DB.prepare(`SELECT file_count FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
-								.bind(art.id, version)
-								.first<{ file_count: number }>()
-						)?.file_count ?? 0);
-			const zipHref = fileCount > 1 ? `${opts.base}?zip=1` : undefined;
 			let html: string;
 			if (viewer === "media") {
 				html = renderMedia(art.title, kind, file.path, file.content_type, rawHref, file.size);
@@ -209,6 +199,16 @@ async function serveFile(
 				// Decided from the stored size, before the body is fetched: rendering a big file could run the Worker out of memory.
 				html = renderTooLarge(art.title, file.path, file.size, rawHref);
 			} else {
+				// Text viewers offer the whole artifact next to the single file, when there is more than that one file.
+				const fileCount =
+					version === art.current_version
+						? art.file_count
+						: ((
+								await env.DB.prepare(`SELECT file_count FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
+									.bind(art.id, version)
+									.first<{ file_count: number }>()
+							)?.file_count ?? 0);
+				const zipHref = fileCount > 1 ? `${opts.base}?zip=1` : undefined;
 				const obj = await env.FILES.get(blobKey(art.id, file.sha256));
 				if (!obj) return renderMessage("Missing", "This file's contents are missing.", 404);
 				const text = await obj.text();
