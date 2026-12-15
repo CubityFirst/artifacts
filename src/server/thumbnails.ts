@@ -128,8 +128,8 @@ export async function captureThumbnail(
 	/** When the caller's time runs out (waitUntil); captures started by the cron have none. */
 	deadline = Number.POSITIVE_INFINITY,
 ): Promise<CaptureResult> {
-	const timeoutMs = Math.min(CAPTURE_TIMEOUT_MS, deadline - Date.now() - CLEANUP_RESERVE_MS);
-	if (timeoutMs < MIN_CAPTURE_MS) return "skipped";
+	const timeLeft = () => Math.min(CAPTURE_TIMEOUT_MS, deadline - Date.now() - CLEANUP_RESERVE_MS);
+	if (timeLeft() < MIN_CAPTURE_MS) return "skipped";
 	// `now` decides eligibility (tests move it forward); the lease always runs from the real clock, so a capture late
 	// in a long cron batch still gets its full lease. Its value also identifies this capture in the writes below.
 	const lease = Math.max(now, Date.now()) + LEASE_MS;
@@ -139,6 +139,12 @@ export async function captureThumbnail(
 		.bind(now, now - RETRY_AFTER_MS, lease, artifactId)
 		.first<ArtifactRow>();
 	if (!art) return "skipped";
+	// Measured after the claim, which can be slow itself.
+	const timeoutMs = timeLeft();
+	if (timeoutMs < MIN_CAPTURE_MS) {
+		await release(env, art.id, lease);
+		return "skipped";
+	}
 	const version = art.current_version;
 	const key = thumbKey(art.id, version, lease);
 	let bytes: Uint8Array;
