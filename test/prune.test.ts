@@ -226,6 +226,7 @@ describe("links and restores of a deleted version", () => {
 		expect((await fetchContent(oldLink)).status).toBe(404);
 		expect((await fetchContent(`${oldLink}a.txt`)).status).toBe(404);
 		expect((await fetchContent(`${oldLink}shared.txt`)).status).toBe(404);
+		expect((await fetchContent(`${oldLink}?zip=1`)).status).toBe(404);
 		const current = await fetchContent(await previewUrl(env, art));
 		expect(current.status).toBe(200);
 		expect(current.text).toContain("AAAA");
