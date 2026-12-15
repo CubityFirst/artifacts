@@ -160,6 +160,16 @@ const MIGRATIONS: string[][] = [
 		`ALTER TABLE artifacts ADD COLUMN delete_on_expiry INTEGER NOT NULL DEFAULT 0`,
 		`CREATE INDEX IF NOT EXISTS artifacts_temporary ON artifacts(expires_at) WHERE delete_on_expiry = 1 AND deleted_at IS NULL`,
 	],
+	// Gallery thumbnails (thumbnails.ts). thumb_version is the version the stored screenshot shows (NULL = none, so
+	// existing artifacts start without one and get backfilled). thumb_lease keeps two captures off one artifact;
+	// the failure columns stop retrying a version that keeps failing.
+	[
+		`ALTER TABLE artifacts ADD COLUMN thumb_version INTEGER`,
+		`ALTER TABLE artifacts ADD COLUMN thumb_lease INTEGER`,
+		`ALTER TABLE artifacts ADD COLUMN thumb_failed_version INTEGER`,
+		`ALTER TABLE artifacts ADD COLUMN thumb_failures INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE artifacts ADD COLUMN thumb_failed_at INTEGER`,
+	],
 ];
 
 let ready: Promise<void> | undefined;

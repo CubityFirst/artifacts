@@ -6,6 +6,7 @@ import { handleContent } from "./content.ts";
 import { ensureSchema, getMeta, setMeta } from "./db.ts";
 import { handleMcp } from "./mcp.ts";
 import { prunePasswordAttempts } from "./throttle.ts";
+import { backfillThumbnails } from "./thumbnails.ts";
 import { upload } from "./upload.ts";
 
 const app = new Hono<AppEnv>();
@@ -90,6 +91,11 @@ export default {
 		if (trashed) console.log(`Moved ${trashed} expired temporary artifact(s) to trash`);
 		// Awaited, not waitUntil: a purge cut off between an artifact's D1 and R2 deletes would orphan its files.
 		await purgeExpiredTrash(env);
+		// Last, so a slow browser can't hold up the purge. Captures pictures that publishes missed and backfills old ones.
+		const thumbs = await backfillThumbnails(env, { limit: 20 });
+		if (thumbs.stored || thumbs.failed || thumbs.postponed) {
+			console.log(`Thumbnails: ${thumbs.stored} captured, ${thumbs.failed} failed${thumbs.postponed ? ", rest postponed (Browser Rendering busy)" : ""}`);
+		}
 	},
 } satisfies ExportedHandler<Env>;
 

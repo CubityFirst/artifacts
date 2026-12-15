@@ -4,7 +4,8 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite-plus";
 
 const TEST_MINIFLARE = {
-	bindings: { SESSION_SECRET: "test-secret", OIDC_CLIENT_ID: "test", OIDC_CLIENT_SECRET: "test" },
+	// Thumbnail tests pass their own capture function; nothing reaches Browser Rendering.
+	bindings: { SESSION_SECRET: "test-secret", OIDC_CLIENT_ID: "test", OIDC_CLIENT_SECRET: "test", THUMBNAILS: "off" },
 	workers: [
 		{
 			name: "cubityfirst-auth",

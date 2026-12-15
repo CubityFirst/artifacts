@@ -282,7 +282,7 @@ export function GalleryPage() {
 					{items.map((a) => (
 						<li key={a.id} className={`card${selected.has(a.id) ? " is-selected" : ""}`}>
 							<Link href={`/a/${a.id}`} className="card-link" aria-label={a.title} />
-							<Thumbnail artifact={a} />
+							<Thumbnail artifact={a} live={data?.thumbnails === false} />
 							<CardStatus artifact={a} />
 							<label className="card-check" title="Select">
 								<input

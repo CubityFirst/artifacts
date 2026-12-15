@@ -9,6 +9,7 @@ import {
 } from "./artifacts.ts";
 import type { User } from "./auth.ts";
 import { contentTypeFor } from "./mime.ts";
+import { scheduleThumbnail } from "./thumbnails.ts";
 import { authenticateBearer, type TokenRow } from "./tokens.ts";
 
 /**
@@ -71,6 +72,7 @@ upload.post("/artifacts", async (c) => {
 		source: `cli:${c.var.token.name}`,
 		files,
 	});
+	scheduleThumbnail(c.env, c.executionCtx as ExecutionContext, art);
 	return c.json(serializeArtifact(c.env, art), 201);
 });
 
@@ -87,6 +89,7 @@ upload.post("/artifacts/:id", async (c) => {
 		message: optional(form, "message"),
 		source: `cli:${c.var.token.name}`,
 	});
+	scheduleThumbnail(c.env, c.executionCtx as ExecutionContext, art);
 	return c.json(serializeArtifact(c.env, art));
 });
 

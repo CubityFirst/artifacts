@@ -842,10 +842,12 @@ textarea.input {
 }
 @media (prefers-color-scheme: dark) {
 	/* Most published pages are light; dim them so a dark gallery isn't a wall of white tiles. */
-	.thumb iframe {
+	.thumb iframe,
+	.thumb .thumb-shot {
 		filter: brightness(0.78) saturate(0.9);
 	}
-	.card:hover .thumb iframe {
+	.card:hover .thumb iframe,
+	.card:hover .thumb .thumb-shot {
 		filter: none;
 	}
 }
@@ -869,6 +871,11 @@ textarea.input {
 	height: 100%;
 	object-fit: cover;
 	transition: opacity 0.25s;
+}
+/* Screenshots are taken at the card's 16:10, from the top of the page. */
+.thumb .thumb-shot {
+	object-position: top;
+	background: #fff;
 }
 .thumb-image img {
 	object-fit: contain;

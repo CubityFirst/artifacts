@@ -23,6 +23,7 @@ import {
 } from "./artifacts.ts";
 import { type AppEnv, isAdmin, sameOrigin, type User } from "./auth.ts";
 import { recentFailures } from "./throttle.ts";
+import { scheduleMissing, scheduleThumbnail, shownThumbnail, thumbKey, thumbnailsEnabled, thumbnailUrl } from "./thumbnails.ts";
 import { createToken, listTokens, revokeToken, tokenExpiry } from "./tokens.ts";
 
 export const api = new Hono<AppEnv & { Variables: { user: User } }>();
@@ -85,9 +86,38 @@ api.get("/artifacts", async (c) => {
 		.bind(c.get("user").id)
 		.all<{ kind: string; n: number; bytes: number }>();
 	const items = await Promise.all(
-		res.items.map(async (a) => ({ ...serializeArtifact(c.env, a), preview_url: await previewUrl(c.env, a) })),
+		res.items.map(async (a) => ({
+			...serializeArtifact(c.env, a),
+			preview_url: await previewUrl(c.env, a),
+			thumbnail_url: thumbnailUrl(a),
+		})),
 	);
-	return c.json({ ...res, items, stats: stats.results });
+	// Lazy backfill: listed artifacts without a picture get one in the background, a few per request.
+	scheduleMissing(c.env, c.executionCtx as ExecutionContext, res.items);
+	// With thumbnails off (local dev), cards without a picture fall back to live previews, as before.
+	return c.json({ ...res, items, stats: stats.results, thumbnails: thumbnailsEnabled(c.env) });
+});
+
+/**
+ * An artifact's gallery picture. It lives on the dashboard origin behind the owner's session, not on the
+ * content origin, so it is never public, even for a private artifact, and needs no signed URL.
+ * Cached only with revalidation: a picture of a private page must not outlive sign-out in the browser's cache.
+ * The ETag makes the revalidation a cheap 304.
+ */
+api.get("/artifacts/:id/thumbnail", async (c) => {
+	const art = await getOwnedArtifact(c.env, c.get("user").id, c.req.param("id"));
+	const version = shownThumbnail(art);
+	if (version === null) return c.json({ error: "No thumbnail" }, 404);
+	const headers = {
+		"content-type": "image/webp",
+		"cache-control": "private, no-cache",
+		etag: `"${art.id}-${version}"`,
+		"x-content-type-options": "nosniff",
+	};
+	if (c.req.header("if-none-match") === headers.etag) return new Response(null, { status: 304, headers });
+	const obj = await c.env.FILES.get(thumbKey(art.id, version));
+	if (!obj) return c.json({ error: "No thumbnail" }, 404);
+	return new Response(obj.body, { headers: { ...headers, "content-length": String(obj.size) } });
 });
 
 api.get("/artifacts/:id", async (c) => {
@@ -144,6 +174,7 @@ api.put("/artifacts/:id/sharing", async (c) => {
 api.post("/artifacts/:id/restore", async (c) => {
 	const { version } = await c.req.json<{ version: number }>();
 	const art = await restoreVersion(c.env, c.get("user").id, c.req.param("id"), Number(version));
+	scheduleThumbnail(c.env, c.executionCtx as ExecutionContext, art);
 	return c.json(serializeArtifact(c.env, art));
 });
 

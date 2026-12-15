@@ -4,6 +4,7 @@ import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validatio
 import { z } from "zod";
 import {
 	ArtifactError,
+	type ArtifactRow,
 	blobKey,
 	createArtifact,
 	editArtifactFile,
@@ -25,6 +26,7 @@ import {
 } from "./artifacts.ts";
 import type { User } from "./auth.ts";
 import { isTextType } from "./mime.ts";
+import { scheduleThumbnail } from "./thumbnails.ts";
 import { authenticateBearer, type TokenRow } from "./tokens.ts";
 
 const CORS = {
@@ -51,7 +53,7 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
 			{ status: 401, headers: { ...CORS, "www-authenticate": `Bearer realm="artifacts"` } },
 		);
 	}
-	const server = buildServer(env, auth.user, auth.token);
+	const server = buildServer(env, ctx, auth.user, auth.token);
 	// Stateless: a fresh server + transport per request, JSON responses (no SSE needed for tools).
 	const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
 	await server.connect(transport);
@@ -128,7 +130,12 @@ function wrap<A>(fn: (args: A) => Promise<unknown>) {
 	};
 }
 
-function buildServer(env: Env, user: User, token: TokenRow) {
+function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRow) {
+	/** Tools that create a version hand the artifact through here, so its thumbnail is captured in the background. */
+	const published = (art: ArtifactRow) => {
+		scheduleThumbnail(env, ctx, art);
+		return serializeArtifact(env, art);
+	};
 	const server = new McpServer(
 		{ name: "artifacts", title: "Artifacts", version: "1.0.0" },
 		{
@@ -179,8 +186,7 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 			annotations: { destructiveHint: false, openWorldHint: true },
 		},
 		wrap(async (args) => {
-			const art = await createArtifact(env, user.id, { ...args, source, message: "Created" });
-			return serializeArtifact(env, art);
+			return published(await createArtifact(env, user.id, { ...args, source, message: "Created" }));
 		}),
 	);
 
@@ -212,13 +218,13 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 		},
 		wrap(async ({ id, restore_version, ...args }) => {
 			if (restore_version === undefined) {
-				return serializeArtifact(env, await updateArtifact(env, user.id, id, { ...args, source }));
+				return published(await updateArtifact(env, user.id, id, { ...args, source }));
 			}
 			const { message, model, files, delete_paths, replace_all, entry, title, description } = args;
 			if (files?.length || delete_paths?.length || replace_all || entry !== undefined || title !== undefined || description !== undefined) {
 				throw new ArtifactError("restore_version can only be combined with message and model");
 			}
-			return serializeArtifact(env, await restoreVersion(env, user.id, id, restore_version, { message, model, source }));
+			return published(await restoreVersion(env, user.id, id, restore_version, { message, model, source }));
 		}),
 	);
 
@@ -240,7 +246,7 @@ function buildServer(env: Env, user: User, token: TokenRow) {
 			annotations: { destructiveHint: false, idempotentHint: false },
 		},
 		wrap(async ({ id, path, edits, message, model }) =>
-			serializeArtifact(env, await editArtifactFile(env, user.id, id, path, edits, { message, source, model })),
+			published(await editArtifactFile(env, user.id, id, path, edits, { message, source, model })),
 		),
 	);
 
