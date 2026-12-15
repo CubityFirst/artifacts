@@ -9,7 +9,8 @@ import type { ArtifactKind } from "./mime.ts";
  * captured in the background when a version is published (waitUntil), lazily when the gallery lists an artifact
  * without one, and by the hourly cron, which also backfills artifacts that predate this feature.
  *
- * Storage: one object per artifact at a/<id>/thumb/<version>.webp, showing the current version. Keeping it under
+ * Storage: one object per artifact at a/<id>/thumb/<version>-<capture>.webp (thumb_key), showing the current version.
+ * Each capture writes its own key, so a late or superseded capture can only ever remove its own object. Keeping it under
  * the artifact's prefix means every delete path that removes a/<id>/ (trash purge, "Delete forever", user
  * deletion, a failed publish) removes it too. Blobs are a/<id>/<sha256> and are only ever deleted by their own
  * hash, so the thumb/ folder never collides with them; anything that sweeps a/<id>/ for unreferenced blobs must
@@ -47,14 +48,17 @@ export interface ThumbColumns {
 	thumb_failed_version: number | null;
 	thumb_failures: number;
 	thumb_failed_at: number | null;
+	/** R2 key of the stored screenshot (thumbKey); set together with thumb_version. */
+	thumb_key: string | null;
 }
 
 export function thumbnailsEnabled(env: Env): boolean {
 	return env.THUMBNAILS === "on";
 }
 
-export function thumbKey(artifactId: string, version: number): string {
-	return `a/${artifactId}/thumb/${version}.webp`;
+/** One key per capture (`tag` is the capture's lease), so two captures of the same version never share an object. */
+export function thumbKey(artifactId: string, version: number, tag: number | string): string {
+	return `a/${artifactId}/thumb/${version}-${tag}.webp`;
 }
 
 /** Thrown when Browser Rendering is out of capacity or quota: try again later, without blaming the artifact. */
@@ -102,7 +106,9 @@ export function shownThumbnail(art: ArtifactRow): number | null {
 export type CaptureResult = "stored" | "skipped" | "failed";
 
 /**
- * Captures one artifact's current version, if it still wants one and no other capture holds it.
+ * Captures one artifact's current version, if it still wants one and no other capture holds it. If the artifact
+ * changed while the browser was busy (a new version, or new sharing), the picture is thrown away and the current
+ * version captured once more: the on-publish capture of that new version found this one holding the artifact.
  * Throws CaptureUnavailable when Browser Rendering is out of capacity, so batches can stop early.
  */
 export async function captureThumbnail(
@@ -110,6 +116,7 @@ export async function captureThumbnail(
 	artifactId: string,
 	capture: Capture = browserCapture,
 	now = Date.now(),
+	retries = 1,
 ): Promise<CaptureResult> {
 	// `now` decides eligibility (tests move it forward); the lease always runs from the real clock, so a capture late
 	// in a long cron batch still gets its full lease. Its value also identifies this capture in the writes below.
@@ -121,7 +128,7 @@ export async function captureThumbnail(
 		.first<ArtifactRow>();
 	if (!art) return "skipped";
 	const version = art.current_version;
-	const key = thumbKey(art.id, version);
+	const key = thumbKey(art.id, version, lease);
 	let bytes: Uint8Array;
 	try {
 		bytes = await withTimeout(capture(env, art, version), CAPTURE_TIMEOUT_MS);
@@ -155,27 +162,21 @@ export async function captureThumbnail(
 	// version, and not trashed, deleted or re-shared (any of which bumps the share epoch, and the capture may have
 	// photographed the "link expired" page).
 	const committed = await env.DB.prepare(
-		`UPDATE artifacts SET thumb_version = ?1, thumb_lease = NULL, thumb_failed_version = NULL, thumb_failures = 0,
-		   thumb_failed_at = NULL
+		`UPDATE artifacts SET thumb_version = ?1, thumb_key = ?5, thumb_lease = NULL, thumb_failed_version = NULL,
+		   thumb_failures = 0, thumb_failed_at = NULL
 		 WHERE id = ?2 AND current_version = ?1 AND share_epoch = ?3 AND deleted_at IS NULL AND thumb_lease = ?4`,
 	)
-		.bind(version, art.id, art.share_epoch, lease)
+		.bind(version, art.id, art.share_epoch, lease, key)
 		.run();
 	if (!committed.meta.changes) {
-		// Remove what this capture wrote, unless the artifact still uses that key or another capture now holds the
-		// artifact (it writes the same key). A row that is gone means the artifact was deleted while this ran, and
-		// its prefix delete may have missed this object.
-		const current = await env.DB.prepare(`SELECT thumb_version, thumb_lease FROM artifacts WHERE id = ?`)
-			.bind(art.id)
-			.first<Pick<ArtifactRow, "thumb_version" | "thumb_lease">>();
-		const inUse =
-			current !== null &&
-			(current.thumb_version === version || (current.thumb_lease !== null && current.thumb_lease !== lease));
-		if (!inUse) await env.FILES.delete(key);
+		// The key is this capture's alone, so removing it can't touch another capture's picture. It also covers an
+		// artifact hard-deleted while this ran, whose prefix delete may have missed this object.
+		await env.FILES.delete(key);
 		await release(env, art.id, lease);
-		return "skipped";
+		return retries > 0 ? captureThumbnail(env, artifactId, capture, Math.max(now, Date.now()), retries - 1) : "skipped";
 	}
-	if (art.thumb_version !== null && art.thumb_version !== version) await env.FILES.delete(thumbKey(art.id, art.thumb_version));
+	// Holding the lease, nothing else committed since the claim, so art.thumb_key is the picture this one replaces.
+	if (art.thumb_key !== null && art.thumb_key !== key) await env.FILES.delete(art.thumb_key);
 	return "stored";
 }
 
@@ -273,7 +274,9 @@ export const browserCapture: Capture = async (env, art, version) => {
 			art.kind === "pdf"
 				? await env.BROWSER.quickAction("screenshot", {
 						...common,
-						html: pdfPage(`${url}?raw=1`),
+						// Served by the content origin (content.ts), not passed as `html`: on about:blank, Chrome refuses the
+						// blob: worker pdf.js needs.
+						url: `${url}?thumbnail=pdf`,
 						gotoOptions: { timeout: NAV_TIMEOUT_MS },
 						waitForSelector: { selector: "#rendered", timeout: NAV_TIMEOUT_MS },
 					})
@@ -295,8 +298,10 @@ export const browserCapture: Capture = async (env, art, version) => {
 
 /**
  * Headless Chrome shows a PDF as a download, not a page, so PDFs are drawn with pdf.js: page 1, full width.
- * pdf.js comes from jsDelivr pinned by hash. fetch() checks the integrity, so a tampered copy never runs next to
- * the signed URL; the verified code then loads from blob: URLs.
+ * The content origin serves this page for a PDF entry opened with ?thumbnail=pdf, so it runs on the artifact's
+ * own origin with its own signed URL, like the artifact itself. pdf.js comes from jsDelivr pinned by hash.
+ * fetch() checks the integrity, so a tampered copy never runs next to the signed URL; the verified code then loads
+ * from blob: URLs.
  */
 const PDFJS = {
 	lib: {

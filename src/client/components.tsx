@@ -379,9 +379,10 @@ export function Thumbnail({ artifact, live = false }: { artifact: Artifact; live
 	const [visible, setVisible] = useState(false);
 	const [scale, setScale] = useState(0.25);
 	const [loaded, setLoaded] = useState(false);
-	// A picture that won't load (deleted meanwhile, session ended) falls back like a missing one.
-	const [broken, setBroken] = useState(false);
-	const shot = artifact.thumbnail_url && !broken ? artifact.thumbnail_url : null;
+	// A picture that won't load (deleted meanwhile, session ended) falls back like a missing one. Remembered by URL,
+	// so a newer picture for the same card is still tried.
+	const [broken, setBroken] = useState<string | null>(null);
+	const shot = artifact.thumbnail_url && artifact.thumbnail_url !== broken ? artifact.thumbnail_url : null;
 
 	useEffect(() => {
 		const el = ref.current;
@@ -418,7 +419,7 @@ export function Thumbnail({ artifact, live = false }: { artifact: Artifact; live
 				loading="lazy"
 				decoding="async"
 				onLoad={() => setLoaded(true)}
-				onError={() => setBroken(true)}
+				onError={() => setBroken(shot)}
 				style={{ opacity: loaded ? 1 : 0 }}
 			/>
 		);

@@ -23,7 +23,7 @@ import {
 } from "./artifacts.ts";
 import { type AppEnv, isAdmin, sameOrigin, type User } from "./auth.ts";
 import { recentFailures } from "./throttle.ts";
-import { scheduleMissing, scheduleThumbnail, shownThumbnail, thumbKey, thumbnailsEnabled, thumbnailUrl } from "./thumbnails.ts";
+import { scheduleMissing, scheduleThumbnail, shownThumbnail, thumbnailsEnabled, thumbnailUrl } from "./thumbnails.ts";
 import { createToken, listTokens, revokeToken, tokenExpiry } from "./tokens.ts";
 
 export const api = new Hono<AppEnv & { Variables: { user: User } }>();
@@ -106,16 +106,18 @@ api.get("/artifacts", async (c) => {
  */
 api.get("/artifacts/:id/thumbnail", async (c) => {
 	const art = await getOwnedArtifact(c.env, c.get("user").id, c.req.param("id"));
-	const version = shownThumbnail(art);
-	if (version === null) return c.json({ error: "No thumbnail" }, 404);
+	if (shownThumbnail(art) === null || !art.thumb_key) return c.json({ error: "No thumbnail" }, 404);
 	const headers = {
 		"content-type": "image/webp",
 		"cache-control": "private, no-cache",
-		etag: `"${art.id}-${version}"`,
+		etag: `"${art.thumb_key.split("/").pop()}"`,
 		"x-content-type-options": "nosniff",
+		// The content origin is same-site, so the session cookie rides along on an <img> there: keep artifacts'
+		// pages from embedding (or probing for) the owner's pictures.
+		"cross-origin-resource-policy": "same-origin",
 	};
 	if (c.req.header("if-none-match") === headers.etag) return new Response(null, { status: 304, headers });
-	const obj = await c.env.FILES.get(thumbKey(art.id, version));
+	const obj = await c.env.FILES.get(art.thumb_key);
 	if (!obj) return c.json({ error: "No thumbnail" }, 404);
 	return new Response(obj.body, { headers: { ...headers, "content-length": String(obj.size) } });
 });

@@ -5,6 +5,7 @@ import {
 	type ArtifactRow,
 	createArtifact,
 	deleteUserData,
+	previewUrl,
 	purgeTrash,
 	restoreFromTrash,
 	setSharing,
@@ -23,7 +24,6 @@ import {
 	MAX_FAILURES,
 	pdfPage,
 	scheduleThumbnail,
-	thumbKey,
 	thumbnailUrl,
 	wantsCapture,
 } from "../src/server/thumbnails.ts";
@@ -56,6 +56,11 @@ async function row(id: string) {
 
 async function keys(id: string) {
 	return (await env.FILES.list({ prefix: `a/${id}/` })).objects.map((o) => o.key);
+}
+
+/** The artifact's screenshot objects in R2. */
+async function thumbs(id: string) {
+	return (await keys(id)).filter((k) => k.startsWith(`a/${id}/thumb/`));
 }
 
 /** A minimal WebP header plus a marker, so tests can tell pictures apart. */
@@ -99,8 +104,9 @@ describe("capturing", () => {
 		const after = await row(art.id);
 		expect(after.thumb_version).toBe(1);
 		expect(after.thumb_lease).toBeNull();
-		expect(await keys(art.id)).toContain(thumbKey(art.id, 1));
-		const obj = await env.FILES.get(thumbKey(art.id, 1));
+		expect(after.thumb_key).toMatch(new RegExp(`^a/${art.id}/thumb/1-\\d+\\.webp$`));
+		expect(await thumbs(art.id)).toEqual([after.thumb_key]);
+		const obj = await env.FILES.get(after.thumb_key!);
 		expect(obj?.httpMetadata?.contentType).toBe("image/webp");
 
 		// Done: nothing more to capture until the next version.
@@ -138,37 +144,64 @@ describe("capturing", () => {
 		expect(thumbnailUrl(v2)).toBe(`/api/artifacts/${art.id}/thumbnail?v=1`);
 
 		expect(await captureThumbnail(env, art.id, fakeCapture(() => webp("two")).capture)).toBe("stored");
-		expect((await row(art.id)).thumb_version).toBe(2);
-		const thumbs = (await keys(art.id)).filter((k) => k.includes("/thumb/"));
-		expect(thumbs).toEqual([thumbKey(art.id, 2)]);
+		const after = await row(art.id);
+		expect(after.thumb_version).toBe(2);
+		expect(after.thumb_key).toContain("/thumb/2-");
+		expect(await thumbs(art.id)).toEqual([after.thumb_key]);
 	});
 
-	it("drops a picture that went stale while it was being taken", async () => {
+	it("drops a picture that went stale while it was being taken, and captures the new version instead", async () => {
 		const user = await newUser();
 		const art = await publish(user.id);
-		// A new version lands while the browser is still busy with version 1.
-		const { capture } = fakeCapture(async () => {
-			await updateArtifact(env, user.id, art.id, { files: [{ path: "index.html", content: "<p>newer</p>" }] });
+		// A new version lands while the browser is still busy with version 1. Its own on-publish capture finds the
+		// artifact held and does nothing, so this capture has to pick it up.
+		let first = true;
+		const { capture, calls } = fakeCapture(async () => {
+			if (first) {
+				first = false;
+				const v2 = await updateArtifact(env, user.id, art.id, { files: [{ path: "index.html", content: "<p>newer</p>" }] });
+				expect(await captureThumbnail(env, v2.id, fakeCapture().capture)).toBe("skipped");
+			}
+			return webp();
+		});
+		expect(await captureThumbnail(env, art.id, capture)).toBe("stored");
+		expect(calls.map((c) => c.version)).toEqual([1, 2]);
+		const after = await row(art.id);
+		expect(after.thumb_version).toBe(2);
+		expect(after.thumb_lease).toBeNull();
+		expect(await thumbs(art.id)).toEqual([after.thumb_key]);
+	});
+
+	it("tries the newer version only once, so a busy artifact can't keep a capture looping", async () => {
+		const user = await newUser();
+		const art = await publish(user.id);
+		let n = 0;
+		const { capture, calls } = fakeCapture(async () => {
+			await updateArtifact(env, user.id, art.id, { files: [{ path: "index.html", content: `<p>${++n}</p>` }] });
 			return webp();
 		});
 		expect(await captureThumbnail(env, art.id, capture)).toBe("skipped");
+		expect(calls).toHaveLength(2);
 		const after = await row(art.id);
 		expect(after.thumb_version).toBeNull();
 		expect(after.thumb_lease).toBeNull();
-		expect((await keys(art.id)).some((k) => k.includes("/thumb/"))).toBe(false);
-		// The newer version is still wanted.
+		expect(await thumbs(art.id)).toEqual([]);
 		expect(wantsCapture(after)).toBe(true);
 	});
 
 	it("drops a picture when sharing changed during the capture (it may show an error page)", async () => {
 		const user = await newUser();
 		const art = await publish(user.id);
-		const { capture } = fakeCapture(async () => {
-			await setSharing(env, user.id, art.id, { visibility: "link" });
-			return webp();
+		const { capture, calls } = fakeCapture(async () => {
+			if (calls.length === 1) await setSharing(env, user.id, art.id, { visibility: "link" });
+			return webp(`call ${calls.length}`);
 		});
-		expect(await captureThumbnail(env, art.id, capture)).toBe("skipped");
-		expect((await row(art.id)).thumb_version).toBeNull();
+		// The first picture is thrown away; the retry, taken with the new sharing, is kept.
+		expect(await captureThumbnail(env, art.id, capture)).toBe("stored");
+		expect(calls).toHaveLength(2);
+		const after = await row(art.id);
+		expect(await thumbs(art.id)).toEqual([after.thumb_key]);
+		expect(await (await env.FILES.get(after.thumb_key!))!.text()).toContain("call 2");
 	});
 
 	it("gives a capture its full lease even late in a long batch", async () => {
@@ -200,8 +233,9 @@ describe("capturing", () => {
 		expect(await captureThumbnail(env, art.id, capture)).toBe("skipped");
 		const after = await row(art.id);
 		expect(after.thumb_version).toBe(1);
-		// The late writer overwrote the same key with an equally current picture, but didn't delete it.
-		expect(await keys(art.id)).toContain(thumbKey(art.id, 1));
+		// Only the second capture's picture is left, untouched by the late one.
+		expect(await thumbs(art.id)).toEqual([after.thumb_key]);
+		expect(await (await env.FILES.get(after.thumb_key!))!.text()).toContain("second");
 	});
 
 	it("lets only one capture work on an artifact at a time", async () => {
@@ -226,7 +260,7 @@ describe("capturing", () => {
 		let after = await row(art.id);
 		expect(after.thumb_failures).toBe(1);
 		expect(after.thumb_lease).toBeNull();
-		expect(await keys(art.id)).not.toContain(thumbKey(art.id, 1));
+		expect(await thumbs(art.id)).toEqual([]);
 
 		// Not retried straight away, then retried after the back-off, up to MAX_FAILURES.
 		expect(await captureThumbnail(env, art.id, bad.capture, now + 60_000)).toBe("skipped");
@@ -331,7 +365,7 @@ describe("deleting", () => {
 		const b = await publish(user.id);
 		await captureThumbnail(env, a.id, fakeCapture().capture);
 		await captureThumbnail(env, b.id, fakeCapture().capture);
-		expect(await keys(a.id)).toContain(thumbKey(a.id, 1));
+		expect(await thumbs(a.id)).toHaveLength(1);
 
 		await trashArtifact(env, user.id, a.id);
 		await purgeTrash(env, { userId: user.id });
@@ -375,6 +409,8 @@ describe("serving", () => {
 		expect(res.headers.get("content-type")).toBe("image/webp");
 		// Revalidated every time, so a private picture doesn't outlive sign-out in the browser cache.
 		expect(res.headers.get("cache-control")).toBe("private, no-cache");
+		// The same-site content origin can't embed it.
+		expect(res.headers.get("cross-origin-resource-policy")).toBe("same-origin");
 		expect(new TextDecoder().decode(await res.arrayBuffer())).toContain("mine");
 		const etag = res.headers.get("etag")!;
 		const again = await call(
@@ -431,6 +467,24 @@ describe("serving", () => {
 });
 
 describe("PDF page", () => {
+	it("is served on the content origin for a PDF entry, and only there", async () => {
+		const user = await newUser();
+		const pdf = await publish(user.id, { files: [{ path: "docs/report.pdf", content: "JVBERi0xLjQK", encoding: "base64" }] });
+		const page = await previewUrl(env, pdf);
+		const res = await call(new Request(`${page}?thumbnail=pdf`, { headers: { "sec-fetch-dest": "document" } }));
+		expect(res.status).toBe(200);
+		expect(res.headers.get("content-type")).toContain("text/html");
+		const html = await res.text();
+		expect(html).toContain("pdfjs-dist@");
+		// The PDF is fetched relative to the page, through the same signed URL.
+		expect(html).toContain(`"pdf":"docs/report.pdf?raw=1"`);
+
+		// Anything else opened that way is just itself.
+		const site = await publish(user.id);
+		const other = await call(new Request(`${await previewUrl(env, site)}?thumbnail=pdf`, { headers: { "sec-fetch-dest": "document" } }));
+		expect(await other.text()).toContain("<h1>hi</h1>");
+	});
+
 	it("pins pdf.js by hash and can't be broken out of by the URL", () => {
 		const html = pdfPage(`https://content.example/t/abc/?raw=1&x=</script><script>alert(1)</script>`);
 		expect(html).not.toContain("</script><script>alert");
