@@ -25,6 +25,7 @@ import {
 	type Visibility,
 } from "./artifacts.ts";
 import { type AppEnv, isAdmin, sameOrigin, type User } from "./auth.ts";
+import { bulkTag, deleteTag, listTags, renameTag } from "./tags.ts";
 import { recentFailures } from "./throttle.ts";
 import { scheduleMissing, scheduleThumbnail, shownThumbnail, thumbnailsEnabled, thumbnailUrl } from "./thumbnails.ts";
 import { createToken, listTokens, revokeToken, tokenExpiry } from "./tokens.ts";
@@ -79,6 +80,7 @@ api.get("/artifacts", async (c) => {
 		q: q.q,
 		kind: q.kind || undefined,
 		visibility: q.visibility || undefined,
+		tag: q.tag || undefined,
 		sort: (["updated", "created", "title", "size"] as const).find((s) => s === q.sort),
 		limit: q.limit ? Number(q.limit) : undefined,
 		offset: q.offset ? Number(q.offset) : undefined,
@@ -147,10 +149,12 @@ api.get("/artifacts/:id", async (c) => {
 });
 
 api.patch("/artifacts/:id", async (c) => {
-	const body = await c.req.json<{ title?: string; description?: string }>();
+	const body = await c.req.json<{ title?: string; description?: string; tags?: string[] }>();
 	const art = await updateArtifact(c.env, c.get("user").id, c.req.param("id"), {
 		title: typeof body.title === "string" ? body.title : undefined,
 		description: typeof body.description === "string" ? body.description : undefined,
+		// Validated (and rejected if not a list) by updateArtifact.
+		tags: body.tags,
 	});
 	return c.json(serializeArtifact(c.env, art));
 });
@@ -245,6 +249,29 @@ api.post("/artifacts/bulk-sharing", async (c) => {
 	if (visibility !== "private" && visibility !== "link") throw new ArtifactError("Bulk sharing supports private or link");
 	for (const id of ids) await setSharing(c.env, c.get("user").id, String(id), { visibility });
 	return c.json({ updated: ids.length });
+});
+
+/** Adds and/or removes tags on a selection. Ids that are missing, someone else's or in trash are skipped. */
+api.post("/artifacts/bulk-tags", async (c) => {
+	const { ids, add, remove } = await c.req.json<{ ids: string[]; add?: string[]; remove?: string[] }>();
+	if (!Array.isArray(ids) || ids.length > 200) throw new ArtifactError("Provide up to 200 ids");
+	const updated = await bulkTag(c.env, c.get("user").id, ids.map(String), { add, remove });
+	return c.json({ updated });
+});
+
+// Tags ----------------------------------------------------------------------------
+
+api.get("/tags", async (c) => c.json({ items: await listTags(c.env, c.get("user").id) }));
+
+/** Renaming to another tag's name merges them; `merged` says so. */
+api.patch("/tags/:id", async (c) => {
+	const { name } = await c.req.json<{ name?: string }>();
+	return c.json(await renameTag(c.env, c.get("user").id, c.req.param("id"), name));
+});
+
+api.delete("/tags/:id", async (c) => {
+	await deleteTag(c.env, c.get("user").id, c.req.param("id"));
+	return c.json({ deleted: c.req.param("id") });
 });
 
 // Trash ---------------------------------------------------------------------------

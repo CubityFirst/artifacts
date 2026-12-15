@@ -18,6 +18,8 @@ export interface Artifact {
 	file_count: number;
 	source: string;
 	model: string;
+	/** Tag names, sorted. */
+	tags: string[];
 	created_at: number;
 	updated_at: number;
 	url: string | null;
@@ -26,6 +28,17 @@ export interface Artifact {
 	/** Static picture of the artifact for gallery cards (dashboard origin, needs the session); null while there is none. */
 	thumbnail_url?: string | null;
 }
+
+export interface Tag {
+	id: string;
+	name: string;
+	/** Artifacts with this tag, not counting trash. */
+	count: number;
+}
+
+/** Same limits as the server's TAG_LIMITS (src/server/tags.ts); the server has the final say. */
+export const TAG_MAX_LENGTH = 40;
+export const TAGS_PER_ARTIFACT = 20;
 
 export interface TrashedArtifact extends Artifact {
 	deleted_at: number;
@@ -159,7 +172,8 @@ export const api = {
 	},
 	get: (id: string, version?: number) =>
 		request<ArtifactDetail>("GET", `/artifacts/${id}${version ? `?version=${version}` : ""}`),
-	update: (id: string, body: { title?: string; description?: string }) => request<Artifact>("PATCH", `/artifacts/${id}`, body),
+	update: (id: string, body: { title?: string; description?: string; tags?: string[] }) =>
+		request<Artifact>("PATCH", `/artifacts/${id}`, body),
 	share: (
 		id: string,
 		body: {
@@ -194,6 +208,12 @@ export const api = {
 	emptyTrash: () => request<{ deleted: number; remaining: number }>("POST", "/trash/empty"),
 	bulkShare: (ids: string[], visibility: "private" | "link") =>
 		request<{ updated: number }>("POST", "/artifacts/bulk-sharing", { ids, visibility }),
+	bulkTags: (ids: string[], change: { add?: string[]; remove?: string[] }) =>
+		request<{ updated: number }>("POST", "/artifacts/bulk-tags", { ids, ...change }),
+	tags: () => request<{ items: Tag[] }>("GET", "/tags"),
+	/** Renaming to an existing tag's name merges the two (`merged`). */
+	renameTag: (id: string, name: string) => request<{ tag: Tag; merged: boolean }>("PATCH", `/tags/${id}`, { name }),
+	deleteTag: (id: string) => request<{ deleted: string }>("DELETE", `/tags/${id}`),
 	tokens: () => request<{ items: Token[] }>("GET", "/tokens"),
 	/** `expiresInDays`: null = never expires. */
 	createToken: (name: string, expiresInDays: number | null) =>
@@ -207,6 +227,30 @@ export const api = {
 		return data.redirect;
 	},
 };
+
+/**
+ * Anything that changes tags or which artifacts count toward them (tagging, trash, restore) calls this, so the
+ * sidebar's tag list and counts refresh without a page load.
+ */
+const TAGS_CHANGED = "artifacts:tags-changed";
+export function notifyTagsChanged() {
+	window.dispatchEvent(new Event(TAGS_CHANGED));
+}
+export function onTagsChanged(fn: () => void) {
+	window.addEventListener(TAGS_CHANGED, fn);
+	return () => window.removeEventListener(TAGS_CHANGED, fn);
+}
+
+/** Splits typed text into tag names, tidied as the server stores them: commas separate tags, inner spaces stay. */
+export function splitTags(text: string): string[] {
+	return text
+		.split(",")
+		.map((t) => t.normalize("NFC").trim().replace(/\s+/g, " "))
+		.filter(Boolean);
+}
+
+/** Case-insensitive (ASCII) key on the NFC form, matching how the server compares tag names. */
+export const tagKey = (name: string) => name.normalize("NFC").replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 export function formatBytes(n: number): string {
 	if (n < 1024) return `${n} B`;

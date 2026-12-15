@@ -108,6 +108,7 @@ const VISIBILITY_TEXT = '"private" (owner only), "link" (anyone with the URL) or
 const MODEL_TEXT = "Your model id.";
 const MESSAGE_TEXT = "Change note for version history.";
 const TRASH_DAYS = Math.round(TRASH_TTL_MS / (24 * 60 * 60 * 1000));
+const TAGS = z.array(z.string());
 
 function ok(data: unknown) {
 	return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
@@ -181,6 +182,7 @@ function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRo
 					.max(MAX_EXPIRY_DAYS)
 					.optional()
 					.describe("The link stops working after this many days. Without temporary, the artifact itself is kept."),
+				tags: TAGS.optional().describe('Group by project, e.g. ["acme-site"]. Matching names are reused.'),
 				model: z.string().optional().describe(MODEL_TEXT),
 			},
 			annotations: { destructiveHint: false, openWorldHint: true },
@@ -211,6 +213,7 @@ function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRo
 				title: z.string().optional(),
 				description: z.string().optional(),
 				entry: z.string().optional().describe("File that opens first; must exist."),
+				tags: TAGS.optional().describe("Replaces all tags; [] removes them."),
 				message: z.string().optional().describe(MESSAGE_TEXT),
 				model: z.string().optional().describe(MODEL_TEXT),
 			},
@@ -220,8 +223,9 @@ function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRo
 			if (restore_version === undefined) {
 				return published(await updateArtifact(env, user.id, id, { ...args, source }));
 			}
-			const { message, model, files, delete_paths, replace_all, entry, title, description } = args;
-			if (files?.length || delete_paths?.length || replace_all || entry !== undefined || title !== undefined || description !== undefined) {
+			const { message, model, files, delete_paths, replace_all, entry, title, description, tags } = args;
+			const other = [entry, title, description, tags].some((v) => v !== undefined);
+			if (files?.length || delete_paths?.length || replace_all || other) {
 				throw new ArtifactError("restore_version can only be combined with message and model");
 			}
 			return published(await restoreVersion(env, user.id, id, restore_version, { message, model, source }));
@@ -318,15 +322,18 @@ function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRo
 					.boolean()
 					.optional()
 					.describe("true: list deleted artifacts instead, newest first, with when each is purged. No query or kind."),
+				tag: z.string().optional(),
 				limit: z.number().int().min(1).max(100).optional().describe("Default 25."),
 				offset: z.number().int().min(0).optional(),
 			},
 			annotations: { readOnlyHint: true },
 		},
-		wrap(async ({ query, kind, trash, limit, offset }) => {
+		wrap(async ({ query, kind, tag, trash, limit, offset }) => {
 			if (trash) {
 				// Silently ignoring a filter would return the whole trash and look like a match.
-				if (query !== undefined || kind !== undefined) throw new ArtifactError("query and kind can't be combined with trash");
+				if (query !== undefined || kind !== undefined || tag !== undefined) {
+					throw new ArtifactError("query, kind and tag can't be combined with trash");
+				}
 				const res = await listTrash(env, user.id, { limit: limit ?? 25, offset });
 				return {
 					total: res.total,
@@ -340,7 +347,7 @@ function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRo
 					})),
 				};
 			}
-			const res = await listArtifacts(env, user.id, { q: query, kind, limit: limit ?? 25, offset });
+			const res = await listArtifacts(env, user.id, { q: query, kind, tag, limit: limit ?? 25, offset });
 			return { total: res.total, offset: res.offset, items: res.items.map((a) => serializeArtifact(env, a)) };
 		}),
 	);

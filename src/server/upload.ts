@@ -17,8 +17,10 @@ import { authenticateBearer, type TokenRow } from "./tokens.ts";
  * Same access tokens as MCP (`Authorization: Bearer art_…`), multipart/form-data bodies:
  *
  *   POST /v1/artifacts       create: file (repeatable), title, description, entry, visibility, password, model, message,
- *                            expires_in_days, temporary (trash it at expiry; default 7 days, shared by link)
- *   POST /v1/artifacts/:id   new version: file, delete (repeatable), replace_all, title, description, entry, model, message
+ *                            expires_in_days, temporary (trash it at expiry; default 7 days, shared by link),
+ *                            tag (repeatable, or comma-separated)
+ *   POST /v1/artifacts/:id   new version: file, delete (repeatable), replace_all, title, description, entry, model, message,
+ *                            tag (replaces the artifact's tags; one empty tag field clears them)
  *   GET  /v1/me              check a token
  *
  * Each `file` part's filename is its path inside the artifact (e.g. "js/app.js"); with curl, set it with
@@ -70,6 +72,7 @@ upload.post("/artifacts", async (c) => {
 		model: optional(form, "model"),
 		message: optional(form, "message") ?? "Created",
 		source: `cli:${c.var.token.name}`,
+		tags: tagFields(form),
 		files,
 	});
 	scheduleThumbnail(c.env, c.executionCtx as ExecutionContext, art);
@@ -88,6 +91,7 @@ upload.post("/artifacts/:id", async (c) => {
 		model: optional(form, "model"),
 		message: optional(form, "message"),
 		source: `cli:${c.var.token.name}`,
+		tags: tagFields(form),
 	});
 	scheduleThumbnail(c.env, c.executionCtx as ExecutionContext, art);
 	return c.json(serializeArtifact(c.env, art));
@@ -107,6 +111,13 @@ async function readForm(request: Request): Promise<FormData> {
 function optional(form: FormData, name: string): string | undefined {
 	const v = form.get(name);
 	return typeof v === "string" ? v : undefined;
+}
+
+/** `tag` fields, each one name or a comma-separated list. Undefined when there are none, so tags are left alone. */
+function tagFields(form: FormData): string[] | undefined {
+	const fields = form.getAll("tag");
+	if (!fields.length) return undefined;
+	return fields.flatMap((v) => (typeof v === "string" ? v.split(",") : [])).map((t) => t.trim()).filter(Boolean);
 }
 
 function flag(form: FormData, name: string): boolean {

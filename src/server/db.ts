@@ -178,6 +178,29 @@ const MIGRATIONS: string[][] = [
 	// artifact's write lock (WriteLock.fence in artifacts.ts). Old versions can now be deleted, so a request whose lock
 	// expired mustn't commit a version pointing at files that a delete removed in the meantime.
 	[`CREATE TABLE IF NOT EXISTS write_lock_guard (held INTEGER NOT NULL, CONSTRAINT write_lock_lost CHECK (held = 1))`],
+	// Tags (tags.ts): each user's own names, linked many-to-many to artifacts. Names are unique per user ignoring
+	// case. Deleting an artifact or a tag removes its links; deleting the user removes their tags.
+	[
+		`CREATE TABLE IF NOT EXISTS tags (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS tags_user_name ON tags(user_id, name COLLATE NOCASE)`,
+		`CREATE TABLE IF NOT EXISTS artifact_tags (
+			artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+			tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+			PRIMARY KEY (artifact_id, tag_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS artifact_tags_tag ON artifact_tags(tag_id)`,
+		// Always empty, like storage_guard: a tag write inserts a row here to check the tag limits inside its own
+		// transaction. The constraint names are how tagLimitError tells the two limits apart.
+		`CREATE TABLE IF NOT EXISTS tag_guard (
+			account_ok INTEGER NOT NULL CONSTRAINT tags_per_account CHECK (account_ok = 1),
+			artifact_ok INTEGER NOT NULL CONSTRAINT tags_per_artifact CHECK (artifact_ok = 1)
+		)`,
+	],
 ];
 
 let ready: Promise<void> | undefined;

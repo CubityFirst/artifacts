@@ -7,6 +7,7 @@ import { GalleryPage } from "./pages/Gallery.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
 import { TrashPage } from "./pages/Trash.tsx";
 import { Link, match, useLocation } from "./router.tsx";
+import { SidebarTags } from "./tags.tsx";
 
 const MeContext = createContext<Me | null>(null);
 export const useMe = () => useContext(MeContext)!;
@@ -180,6 +181,7 @@ function Shell() {
 							</Link>
 						) : null}
 					</nav>
+					<SidebarTags onGallery={onGallery} />
 					{storage.usage ? <SidebarStorage usage={storage.usage} /> : null}
 					<div className="sidebar-user">
 						<span className="sidebar-avatar" title={collapsed ? name : undefined}>

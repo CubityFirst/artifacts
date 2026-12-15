@@ -113,6 +113,12 @@ const PATHS: Record<string, ReactNode> = {
 	pencil: <path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4ZM13.5 6.5l4 4" />,
 	refresh: <path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" />,
 	plus: <path d="M12 5v14M5 12h14" />,
+	tag: (
+		<>
+			<path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9-9-9Z" />
+			<circle cx="7.5" cy="7.5" r="1.5" />
+		</>
+	),
 	users: (
 		<>
 			<circle cx="9" cy="8" r="3.5" />

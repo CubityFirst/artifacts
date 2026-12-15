@@ -5,13 +5,19 @@ import {
 	formatBytes,
 	type Kind,
 	KIND_LABEL,
+	notifyTagsChanged,
+	onTagsChanged,
 	sourceLabel,
+	splitTags,
+	type Tag,
+	tagKey,
 	timeAgo,
 	type Visibility,
 } from "../api.ts";
 import { useStorage } from "../App.tsx";
 import { ConfirmDialog, Icon, kindIcon, Thumbnail, useToast } from "../components.tsx";
 import { Link, navigate, useLocation } from "../router.tsx";
+import { TagInput, tagHref, useTags } from "../tags.tsx";
 
 const PAGE = 48;
 const SORTS = [
@@ -34,8 +40,10 @@ export function GalleryPage() {
 	const kind = (search.get("kind") ?? "") as Kind | "";
 	const sort = search.get("sort") ?? "updated";
 	const q = search.get("q") ?? "";
+	const tag = search.get("tag") ?? "";
 	const toast = useToast();
 	const { refresh: refreshStorage } = useStorage();
+	const allTags = useTags();
 
 	const [query, setQuery] = useState(q);
 	const [data, setData] = useState<Awaited<ReturnType<typeof api.list>> | null>(null);
@@ -45,6 +53,7 @@ export function GalleryPage() {
 	const [selected, setSelected] = useState<Set<string>>(new Set());
 	const [confirm, setConfirm] = useState(false);
 	const [confirmShare, setConfirmShare] = useState(false);
+	const [tagging, setTagging] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const bulk = async (run: () => Promise<string>) => {
 		setBusy(true);
@@ -96,10 +105,16 @@ export function GalleryPage() {
 			const id = ++reqId.current;
 			setLoading(true);
 			try {
-				const res = await api.list({ q, kind, visibility, sort, limit: PAGE, offset });
+				const res = await api.list({ q, kind, visibility, tag, sort, limit: PAGE, offset });
 				if (id !== reqId.current) return;
 				setData(res);
 				setItems((prev) => (offset === 0 ? res.items : [...prev, ...res.items]));
+				// A fresh first page can drop artifacts (retagged out of the filter, or now past the first page): deselect
+				// those, so a later bulk action never reaches ones that aren't on screen.
+				if (offset === 0) {
+					const shown = new Set(res.items.map((i) => i.id));
+					setSelected((s) => ([...s].every((id) => shown.has(id)) ? s : new Set([...s].filter((id) => shown.has(id)))));
+				}
 				setError(null);
 			} catch (err) {
 				if (id === reqId.current) setError(err instanceof Error ? err.message : String(err));
@@ -107,13 +122,16 @@ export function GalleryPage() {
 				if (id === reqId.current) setLoading(false);
 			}
 		},
-		[q, kind, visibility, sort],
+		[q, kind, visibility, tag, sort],
 	);
 
 	useEffect(() => {
 		setSelected(new Set());
 		void load(0);
 	}, [load]);
+
+	// Cards show tags, so a rename or delete from the sidebar (or any tag change) reloads the list.
+	useEffect(() => onTagsChanged(() => void load(0)), [load]);
 
 	const totals = useMemo(() => {
 		const stats = data?.stats ?? [];
@@ -133,7 +151,13 @@ export function GalleryPage() {
 		});
 
 	const view = VIEWS.find((v) => v.value === visibility) ?? VIEWS[0];
-	const filtered = !!(q || kind || visibility);
+	const filtered = !!(q || kind || visibility || tag);
+	// The tag as the account spells it (the URL may differ in case), and the ones worth offering in the picker.
+	const activeTag = tag ? (allTags?.find((t) => tagKey(t.name) === tagKey(tag))?.name ?? tag) : "";
+	const pickable = (allTags ?? []).filter((t) => t.count > 0 || t.name === activeTag);
+	// A link to a tag that no longer exists still needs an option, or the picker would claim "All tags".
+	if (activeTag && !pickable.some((t) => t.name === activeTag)) pickable.unshift({ id: "", name: activeTag, count: 0 });
+	const selectedItems = items.filter((i) => selected.has(i.id));
 	const selecting = selected.size > 0;
 	// A brand-new library has nothing to search, filter or sort: lead with the onboarding instead.
 	const emptyLibrary = !!data && !error && totals.count === 0 && !filtered;
@@ -204,24 +228,59 @@ export function GalleryPage() {
 			</div>
 
 			<div className="toolbar" hidden={emptyLibrary}>
-				<div className="chips" role="group" aria-label="Filter by type">
-					<button type="button" className="chip" aria-pressed={!kind} onClick={() => setParam("kind", "")}>
-						All
-					</button>
-					{totals.kinds.map((s) => (
-						<button
-							type="button"
-							key={s.kind}
-							className="chip"
-							aria-pressed={kind === s.kind}
-							onClick={() => setParam("kind", kind === s.kind ? "" : s.kind)}
-						>
-							<Icon name={kindIcon(s.kind)} size={14} />
-							{KIND_LABEL[s.kind]}
-							<span className="chip-count">{s.n}</span>
+				<div className="toolbar-filters">
+					{activeTag ? (
+						<span className="active-tag">
+							<Icon name="tag" size={14} />
+							<span>
+								Tagged <strong>{activeTag}</strong>
+							</span>
+							<button
+								type="button"
+								className="icon-btn"
+								aria-label={`Stop filtering by ${activeTag}`}
+								title="Show all tags"
+								onClick={() => setParam("tag", "")}
+							>
+								<Icon name="close" size={14} />
+							</button>
+						</span>
+					) : null}
+					<div className="chips" role="group" aria-label="Filter by type">
+						<button type="button" className="chip" aria-pressed={!kind} onClick={() => setParam("kind", "")}>
+							All
 						</button>
-					))}
+						{totals.kinds.map((s) => (
+							<button
+								type="button"
+								key={s.kind}
+								className="chip"
+								aria-pressed={kind === s.kind}
+								onClick={() => setParam("kind", kind === s.kind ? "" : s.kind)}
+							>
+								<Icon name={kindIcon(s.kind)} size={14} />
+								{KIND_LABEL[s.kind]}
+								<span className="chip-count">{s.n}</span>
+							</button>
+						))}
+					</div>
 				</div>
+				{/* The sidebar lists tags on wide screens; when it's a rail or a top bar, pick one here. */}
+				{pickable.length ? (
+					<select
+						className="select tag-select"
+						value={activeTag}
+						onChange={(e) => setParam("tag", e.target.value)}
+						aria-label="Filter by tag"
+					>
+						<option value="">All tags</option>
+						{pickable.map((t) => (
+							<option key={t.id || t.name} value={t.name}>
+								{t.name} ({t.count})
+							</option>
+						))}
+					</select>
+				) : null}
 				<select className="select" value={sort} onChange={(e) => setParam("sort", e.target.value === "updated" ? "" : e.target.value)} aria-label="Sort">
 					{SORTS.map(([v, label]) => (
 						<option key={v} value={v}>
@@ -242,6 +301,9 @@ export function GalleryPage() {
 						<span className="muted">All {items.length} shown are selected</span>
 					)}
 					<span className="grow" />
+					<button type="button" className="btn" disabled={busy} onClick={() => setTagging(true)}>
+						<Icon name="tag" size={16} /> Tags
+					</button>
 					<button type="button" className="btn" disabled={busy} onClick={() => setConfirmShare(true)}>
 						<Icon name="globe" size={16} /> Share by link
 					</button>
@@ -276,7 +338,7 @@ export function GalleryPage() {
 					</button>
 				</div>
 			) : !loading && items.length === 0 ? (
-				<EmptyState filtered={!!(q || kind || visibility)} />
+				<EmptyState filtered={filtered} />
 			) : (
 				<ul className="grid" aria-busy={loading}>
 					{items.map((a) => (
@@ -307,6 +369,21 @@ export function GalleryPage() {
 										<span className="muted">{timeAgo(a.updated_at)}</span>
 									)}
 								</div>
+								{a.tags.length ? (
+									// Mouse shortcuts to the filter the sidebar offers, so they stay out of the tab order.
+									<div className="card-tags">
+										{a.tags.slice(0, 3).map((t) => (
+											<Link key={t} href={tagHref(t, true)} className="card-tag" tabIndex={-1} title={`Show artifacts tagged "${t}"`}>
+												{t}
+											</Link>
+										))}
+										{a.tags.length > 3 ? (
+											<span className="card-tag card-tag-more" title={a.tags.slice(3).join(", ")}>
+												+{a.tags.length - 3}
+											</span>
+										) : null}
+									</div>
+								) : null}
 								{a.source || a.model ? (
 									<div className="card-source muted" title={[sourceLabel(a.source), a.model].filter(Boolean).join(" · ")}>
 										{[a.model, sourceLabel(a.source)].filter(Boolean).join(" · ")}
@@ -363,12 +440,117 @@ export function GalleryPage() {
 					toast(`Moved ${res.deleted.length} to trash`);
 					setConfirm(false);
 					setSelected(new Set());
-					void load(0);
 					// The total stays the same, but the sidebar meter shows the trash share separately.
 					refreshStorage();
+					// Trashed artifacts stop counting toward their tags; this also reloads the list.
+					notifyTagsChanged();
 				}}
 			/>
+			<BulkTagsDialog open={tagging} items={selectedItems} suggestions={allTags} onClose={() => setTagging(false)} />
 		</div>
+	);
+}
+
+/** Adds tags to every selected artifact and/or takes chosen tags off them, in one request. */
+function BulkTagsDialog({
+	open,
+	items,
+	suggestions,
+	onClose,
+}: {
+	open: boolean;
+	items: Artifact[];
+	suggestions: Tag[] | null;
+	onClose: () => void;
+}) {
+	const toast = useToast();
+	const [add, setAdd] = useState<string[]>([]);
+	const [remove, setRemove] = useState<Set<string>>(new Set());
+	// What's typed in the Add field but not yet a chip: Apply includes it, since some browsers (Safari) don't blur
+	// the field when a button is clicked.
+	const draft = useRef("");
+	useEffect(() => {
+		if (!open) return;
+		setAdd([]);
+		setRemove(new Set());
+		draft.current = "";
+	}, [open]);
+	// Tags already on the selection, keyed case-insensitively, with how many of the selected artifacts carry each.
+	const present = new Map<string, { name: string; n: number }>();
+	for (const a of items) {
+		for (const t of a.tags) {
+			const entry = present.get(tagKey(t)) ?? { name: t, n: 0 };
+			entry.n++;
+			present.set(tagKey(t), entry);
+		}
+	}
+	const onSelection = [...present.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
+	const count = items.length;
+	return (
+		<ConfirmDialog
+			open={open}
+			title={`Tags for ${count} ${count === 1 ? "artifact" : "artifacts"}`}
+			confirmLabel="Apply"
+			onClose={onClose}
+			onConfirm={async () => {
+				const removeNames = onSelection.filter(([k]) => remove.has(k)).map(([, v]) => v.name);
+				const adding = [...add];
+				for (const t of splitTags(draft.current)) if (!adding.some((a) => tagKey(a) === tagKey(t))) adding.push(t);
+				if (!adding.length && !removeNames.length) return onClose();
+				try {
+					const res = await api.bulkTags(
+						items.map((i) => i.id),
+						{ add: adding, remove: removeNames },
+					);
+					toast(`Updated tags on ${res.updated} ${res.updated === 1 ? "artifact" : "artifacts"}`);
+					onClose();
+					notifyTagsChanged();
+				} catch (err) {
+					toast(err instanceof Error ? err.message : "Couldn't update tags", "error");
+				}
+			}}
+			body={
+				<div className="stack">
+					<div className="field">
+						<span>Add to all of them</span>
+						<TagInput
+							value={add}
+							onChange={setAdd}
+							onDraft={(t) => (draft.current = t)}
+							suggestions={suggestions}
+							label="Tags to add"
+						/>
+					</div>
+					{onSelection.length ? (
+						<fieldset className="tag-remove">
+							<legend>Remove</legend>
+							{onSelection.map(([key, { name, n }]) => (
+								<label key={key} className="check-row">
+									<input
+										type="checkbox"
+										checked={remove.has(key)}
+										onChange={(e) =>
+											setRemove((s) => {
+												const next = new Set(s);
+												if (e.target.checked) next.add(key);
+												else next.delete(key);
+												return next;
+											})
+										}
+									/>
+									<span>
+										{name}
+										<span className="muted">
+											On {n} of {count}
+										</span>
+									</span>
+								</label>
+							))}
+						</fieldset>
+					) : null}
+				</div>
+			}
+		/>
 	);
 }
 
