@@ -8,6 +8,7 @@ import {
 	normalizePath as normalizePathUnsafe,
 } from "./mime.ts";
 import { resetPasswordAttempts } from "./throttle.ts";
+import type { ThumbColumns } from "./thumbnails.ts";
 
 export const LIMITS = {
 	maxFileBytes: 50 * 1024 * 1024,
@@ -28,7 +29,7 @@ export const LIMITS = {
 
 export type Visibility = "private" | "link" | "password";
 
-export interface ArtifactRow {
+export interface ArtifactRow extends ThumbColumns {
 	id: string;
 	user_id: string;
 	slug: string;
@@ -1047,6 +1048,13 @@ export async function deletePrefix(env: Env, prefix: string) {
 
 /** Deletes a user and everything they own, trash included (D1 cascades; R2 needs explicit deletes). */
 export async function deleteUserData(env: Env, userId: string) {
+	// Trash everything first and revoke it, so no background thumbnail capture (thumbnails.ts) can start, or commit a
+	// picture into a prefix that has already been swept.
+	await env.DB.prepare(
+		`UPDATE artifacts SET deleted_at = COALESCE(deleted_at, ?), share_epoch = share_epoch + 1 WHERE user_id = ?`,
+	)
+		.bind(Date.now(), userId)
+		.run();
 	const { results } = await env.DB.prepare(`SELECT id FROM artifacts WHERE user_id = ?`).bind(userId).all<{ id: string }>();
 	for (const { id } of results) await deletePrefix(env, `a/${id}/`);
 	await env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(userId).run();

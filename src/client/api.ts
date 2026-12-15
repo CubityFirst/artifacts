@@ -23,6 +23,8 @@ export interface Artifact {
 	url: string | null;
 	dashboard_url: string;
 	preview_url?: string;
+	/** Static picture of the artifact for gallery cards (dashboard origin, needs the session); null while there is none. */
+	thumbnail_url?: string | null;
 }
 
 export interface TrashedArtifact extends Artifact {
@@ -141,6 +143,8 @@ export const api = {
 			limit: number;
 			offset: number;
 			stats: { kind: Kind; n: number; bytes: number }[];
+			/** Whether the server captures thumbnails. When it doesn't (local dev), cards fall back to live previews. */
+			thumbnails: boolean;
 		}>("GET", `/artifacts?${qs}`);
 	},
 	get: (id: string, version?: number) =>

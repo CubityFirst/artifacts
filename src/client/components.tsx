@@ -368,12 +368,21 @@ export function ConfirmDialog({
 
 const IFRAME_KINDS = new Set<Kind>(["html", "markdown", "code", "text", "data"]);
 
-/** Live, lazily-mounted preview of an artifact for gallery cards. */
-export function Thumbnail({ artifact }: { artifact: Artifact }) {
+/**
+ * Lazily-mounted picture of an artifact for gallery cards: its static thumbnail when the server has one, the file
+ * itself for images and video, otherwise the kind icon. `live` allows a live sandboxed iframe as the fallback for
+ * pages; that is only used when the server doesn't capture thumbnails (local dev), since dozens of untrusted pages
+ * running at once is what thumbnails replace.
+ */
+export function Thumbnail({ artifact, live = false }: { artifact: Artifact; live?: boolean }) {
 	const ref = useRef<HTMLDivElement>(null);
 	const [visible, setVisible] = useState(false);
 	const [scale, setScale] = useState(0.25);
 	const [loaded, setLoaded] = useState(false);
+	// A picture that won't load (deleted meanwhile, session ended) falls back like a missing one. Remembered by URL,
+	// so a newer picture for the same card is still tried.
+	const [broken, setBroken] = useState<string | null>(null);
+	const shot = artifact.thumbnail_url && artifact.thumbnail_url !== broken ? artifact.thumbnail_url : null;
 
 	useEffect(() => {
 		const el = ref.current;
@@ -401,8 +410,21 @@ export function Thumbnail({ artifact }: { artifact: Artifact }) {
 
 	const src = artifact.preview_url;
 	let content: ReactNode = null;
-	if (visible && src) {
-		if (IFRAME_KINDS.has(artifact.kind)) {
+	if (visible && shot) {
+		content = (
+			<img
+				className="thumb-shot"
+				src={shot}
+				alt=""
+				loading="lazy"
+				decoding="async"
+				onLoad={() => setLoaded(true)}
+				onError={() => setBroken(shot)}
+				style={{ opacity: loaded ? 1 : 0 }}
+			/>
+		);
+	} else if (visible && src) {
+		if (live && IFRAME_KINDS.has(artifact.kind)) {
 			content = (
 				<iframe
 					src={src}

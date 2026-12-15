@@ -39,6 +39,8 @@ export default defineConfig({
 			env: {
 				DB: bindings.d1({ name: "artifacts" }),
 				FILES: bindings.r2({ name: "artifacts-files" }),
+				// Browser Rendering takes the gallery's thumbnail screenshots (src/server/thumbnails.ts).
+				BROWSER: bindings.browser(),
 				ASSETS: bindings.assets(),
 
 				APP_ORIGIN: bindings.text(origins.app),
@@ -46,6 +48,10 @@ export default defineConfig({
 
 				// Storage each account may use, in GB, counting old versions and trash. "0" turns the limit off.
 				STORAGE_LIMIT_GB: bindings.text("10"),
+
+				// "on" captures gallery thumbnails with Browser Rendering; "off" shows live previews instead. Off in local
+				// dev: a remote browser can't reach the dev content origin, and Browser Rendering time is billed.
+				THUMBNAILS: bindings.text(dev ? "off" : "on"),
 
 				// OpenID Connect: "Sign in with cubityfir.st".
 				OIDC_ISSUER: bindings.text("https://auth.cubityfir.st"),

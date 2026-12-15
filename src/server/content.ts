@@ -12,6 +12,7 @@ import {
 	renderTooLarge,
 } from "./render.ts";
 import { beginAttempt, recordFailure, recordSuccess } from "./throttle.ts";
+import { pdfPage } from "./thumbnails.ts";
 import { zipLength, zipStream } from "./zip.ts";
 
 /**
@@ -182,6 +183,14 @@ async function serveFile(
 	const navigating = dest === "document" || dest === "iframe" || (dest === null && isEntry);
 	const kind = kindFor(file.path, file.content_type);
 	const cacheControl = opts.privateCache ? "private, no-cache" : "public, no-cache";
+
+	// The page gallery thumbnails photograph for a PDF (thumbnails.ts): page 1 drawn by pdf.js. It runs here, on the
+	// artifact's own origin, because headless Chrome can't show PDFs and pdf.js's worker won't start on about:blank.
+	if (!raw && !download && navigating && isEntry && kind === "pdf" && url.searchParams.get("thumbnail") === "pdf") {
+		return new Response(request.method === "HEAD" ? null : pdfPage(rawHref), {
+			headers: { ...COMMON_HEADERS, "content-type": "text/html; charset=utf-8", "cache-control": cacheControl },
+		});
+	}
 
 	// Viewer pages for anything a browser wouldn't present nicely on its own.
 	if (!raw && !download && navigating) {
