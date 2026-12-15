@@ -59,7 +59,7 @@ describe("text viewers and big files", () => {
 			expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
 			const html = await res.text();
 			expect(html).toContain("too large to preview");
-			expect(html).toContain("2.0 MB");
+			expect(html).toContain("1.0 MB");
 			const raw = `${path}?raw=1`;
 			expect(html).toContain(`href="${raw}"`);
 			expect(html).toContain(`href="${raw}&amp;download=1"`);

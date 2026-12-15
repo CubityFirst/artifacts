@@ -153,13 +153,14 @@ function humanSize(n: number): string {
 
 /**
  * Largest file the code/text/data viewers will render. The caller checks this against the stored size before
- * reading the body, because rendering holds several copies at once: the decoded string (up to 2 bytes per
- * character), its HTML-escaped form (up to 6x for a file full of quotes), the page around it and the UTF-8 bytes of
- * the response. At 2 MB that comes to about 30 MB at worst, well below the Worker's 128 MB memory limit, where the
- * 50 MB file limit would not. It also matches the browser side: highlight.js freezes the tab well before a file this
- * size, and the CSV table already falls back at 2 million characters. Raw and Download stream any size.
+ * reading the body, because rendering holds several copies at once: the decoded string, its HTML-escaped form (6x
+ * for a file full of quotes) with the bookkeeping for each replacement, the page around it and the UTF-8 bytes of
+ * the response. Measured in V8, a file of nothing but quotes needs about 26 MB of heap per MB while it renders, and
+ * plain text almost none. One isolate serves several requests at once and has 128 MB in all, so 1 MB (about 28 MB
+ * at worst) leaves room for a few at a time, where the 50 MB file limit would need over a gigabyte. Bigger text is
+ * no use in the viewer anyway: highlight.js freezes the tab on files this size. Raw and Download stream any size.
  */
-export const MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
+export const MAX_PREVIEW_BYTES = 1024 * 1024;
 
 /**
  * Largest Markdown file rendered as formatted text; bigger ones (up to MAX_PREVIEW_BYTES) show their source in the
