@@ -30,6 +30,10 @@ export default defineConfig(({ mode }) => ({
 	},
 	test: {
 		include: ["test/**/*.test.ts"],
+		// The password tests run real PBKDF2 (100k iterations) per request and take a few seconds when the
+		// files run in parallel on a cold or small machine (CI). Vitest's 5 s default can time one out, and
+		// a timed-out test keeps sending requests into the next one.
+		testTimeout: 30_000,
 	},
 	fmt: { useTabs: true },
 	lint: {

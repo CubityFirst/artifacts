@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels that PR's older run. Pushes to main each get their own group: in a
+# shared group GitHub keeps only one pending run and drops the rest, so a commit would go untested.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Typecheck and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # cf CLI usage telemetry is on by default, including in CI.
+      CF_SEND_TELEMETRY: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # A range, not just "24": a bare major can resolve to an older 24.x cached on the
+          # runner image, below the ^24.22.0 floor in package.json "engines".
+          node-version: "^24.22.0"
+          cache: npm
+
+      - run: npm ci
+
+      # `cf workers types` builds .cloudflare/types from cloudflare.config.ts and runtime types it
+      # gets from the locally installed workerd, offline and without a Cloudflare account.
+      - run: npm run typecheck
+
+      # Runs inside a local workerd (Miniflare) with test secrets from vite.config.ts.
+      - run: npm test
