@@ -115,7 +115,7 @@ describe("the storage limit error", () => {
 		// What has to be freed, so two rounded figures can't look like enough.
 		expect(message).toContain("this change adds at least 1000 B, so free at least 353 B before trying again");
 		expect(message).toContain("keep counting until they are deleted for good");
-		expect(message).toContain("delete artifacts you no longer need and then empty the trash");
+		expect(message).toContain("delete old versions (on an artifact's Versions tab) or artifacts you no longer need, and then empty the trash");
 		// Nothing is in the trash, so it doesn't point there as if that would help.
 		expect(message).not.toContain("/trash");
 	});

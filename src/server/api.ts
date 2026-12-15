@@ -4,12 +4,15 @@ import {
 	ArtifactError,
 	deleteFromTrash,
 	deleteUserData,
+	estimatePrune,
 	getOwnedArtifact,
 	listArtifacts,
 	listFiles,
 	listTrash,
 	listVersions,
 	previewUrl,
+	type PruneTarget,
+	pruneVersions,
 	purgeTrash,
 	restoreFromTrash,
 	restoreVersion,
@@ -178,6 +181,42 @@ api.post("/artifacts/:id/restore", async (c) => {
 	const art = await restoreVersion(c.env, c.get("user").id, c.req.param("id"), Number(version));
 	scheduleThumbnail(c.env, c.executionCtx as ExecutionContext, art);
 	return c.json(serializeArtifact(c.env, art));
+});
+
+// Deleting old versions frees storage. Unlike artifacts, they don't go to trash: they're gone for good, so the
+// dashboard asks first and shows the estimate.
+
+/** A version number or count from a URL. Strict: `Number()` would turn "" and " " into 0. */
+function wholeNumber(raw: string, name: string): number {
+	if (!/^\d{1,9}$/.test(raw)) throw new ArtifactError(`${name} must be a whole number`);
+	return Number(raw);
+}
+
+api.get("/artifacts/:id/versions/delete-estimate", async (c) => {
+	const { version, keep } = c.req.query();
+	let target: PruneTarget;
+	if (version !== undefined) target = { version: wholeNumber(version, "version") };
+	else if (keep !== undefined) target = { keep: wholeNumber(keep, "keep") };
+	else throw new ArtifactError("Say which version to delete, or how many to keep");
+	return c.json(await estimatePrune(c.env, c.get("user").id, c.req.param("id"), target));
+});
+
+api.delete("/artifacts/:id/versions/:version", async (c) => {
+	const target = { version: wholeNumber(c.req.param("version"), "version") };
+	return c.json(await pruneVersions(c.env, c.get("user").id, c.req.param("id"), target));
+});
+
+// `{ keep, expect }`: `expect` is the list from the estimate the user confirmed, so only those versions can go.
+// Checked by type, not coerced: Number(true) is 1, which would delete every old version.
+api.post("/artifacts/:id/versions/prune", async (c) => {
+	const body = await c.req.json<unknown>().catch(() => null);
+	const { keep, expect } = (body && typeof body === "object" ? body : {}) as { keep?: unknown; expect?: unknown };
+	if (typeof keep !== "number") throw new ArtifactError("keep must be a whole number of at least 1");
+	if (!(Array.isArray(expect) && expect.every((v) => Number.isInteger(v)))) {
+		throw new ArtifactError("expect must be the list of version numbers being deleted, from the estimate");
+	}
+	const target = { keep, expect: expect as number[] };
+	return c.json(await pruneVersions(c.env, c.get("user").id, c.req.param("id"), target));
 });
 
 // Deleting moves to trash; /trash restores or deletes for good.

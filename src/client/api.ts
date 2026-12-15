@@ -45,6 +45,16 @@ export interface Version {
 	created_at: number;
 }
 
+/** One old version, or every version but the newest `keep`. */
+export type PruneTarget = { version: number } | { keep: number };
+
+export interface PruneResult {
+	/** Versions deleted (or that would be), newest first. */
+	versions: number[];
+	/** Storage freed: files no remaining version uses. */
+	freed_bytes: number;
+}
+
 export interface ArtifactDetail extends Artifact {
 	viewing_version: number;
 	viewing_entry: string;
@@ -161,6 +171,17 @@ export const api = {
 		},
 	) => request<Artifact>("PUT", `/artifacts/${id}/sharing`, body),
 	restore: (id: string, version: number) => request<Artifact>("POST", `/artifacts/${id}/restore`, { version }),
+	/** What deleting one old version (or all but the newest `keep`) would remove and free, without doing it. */
+	estimatePrune: (id: string, target: PruneTarget) =>
+		request<PruneResult>(
+			"GET",
+			`/artifacts/${id}/versions/delete-estimate?${"version" in target ? `version=${target.version}` : `keep=${target.keep}`}`,
+		),
+	/** `expect`: the versions the user confirmed deleting (required for "keep N"); a 409 if "keep N" now means others. */
+	prune: (id: string, target: PruneTarget, expect?: number[]) =>
+		"version" in target
+			? request<PruneResult>("DELETE", `/artifacts/${id}/versions/${target.version}`)
+			: request<PruneResult>("POST", `/artifacts/${id}/versions/prune`, { keep: target.keep, expect }),
 	remove: (id: string) => request<{ deleted: string }>("DELETE", `/artifacts/${id}`),
 	bulkDelete: (ids: string[]) => request<{ deleted: string[] }>("POST", "/artifacts/bulk-delete", { ids }),
 	trash: (offset = 0) =>
