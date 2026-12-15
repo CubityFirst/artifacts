@@ -81,12 +81,12 @@ assert.equal(res.headers.get("content-type"), "text/css; charset=utf-8");
 step(`share by link → ${shared.url} serves v2 + style.css`);
 
 // Password protection
-const pw = await tool("set_artifact_sharing", { id: site.id, visibility: "password", password: "hunter2" });
+const pw = await tool("set_artifact_sharing", { id: site.id, visibility: "password", password: "hunter22" });
 res = await fetch(pw.url);
-assert.match(await res.text(), /password protected/);
+assert.match(await res.text(), /Password required/);
 res = await fetch(pw.url, { method: "POST", body: new URLSearchParams({ password: "wrong" }), redirect: "manual" });
 assert.equal(res.status, 401);
-res = await fetch(pw.url, { method: "POST", body: new URLSearchParams({ password: "hunter2" }), redirect: "manual" });
+res = await fetch(pw.url, { method: "POST", body: new URLSearchParams({ password: "hunter22" }), redirect: "manual" });
 assert.equal(res.status, 303);
 const unlocked = new URL(res.headers.get("location"), pw.url).href;
 res = await fetch(unlocked);
