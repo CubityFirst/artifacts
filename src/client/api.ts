@@ -177,7 +177,7 @@ export const api = {
 			"GET",
 			`/artifacts/${id}/versions/delete-estimate?${"version" in target ? `version=${target.version}` : `keep=${target.keep}`}`,
 		),
-	/** `expect`: the versions the user confirmed deleting; the server refuses (409) if "keep N" now means others. */
+	/** `expect`: the versions the user confirmed deleting (required for "keep N"); a 409 if "keep N" now means others. */
 	prune: (id: string, target: PruneTarget, expect?: number[]) =>
 		"version" in target
 			? request<PruneResult>("DELETE", `/artifacts/${id}/versions/${target.version}`)

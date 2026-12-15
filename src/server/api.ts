@@ -206,15 +206,16 @@ api.delete("/artifacts/:id/versions/:version", async (c) => {
 	return c.json(await pruneVersions(c.env, c.get("user").id, c.req.param("id"), target));
 });
 
-// `{ keep, expect? }`. Checked by type, not coerced: Number(true) is 1, which would delete every old version.
+// `{ keep, expect }`: `expect` is the list from the estimate the user confirmed, so only those versions can go.
+// Checked by type, not coerced: Number(true) is 1, which would delete every old version.
 api.post("/artifacts/:id/versions/prune", async (c) => {
 	const body = await c.req.json<unknown>().catch(() => null);
 	const { keep, expect } = (body && typeof body === "object" ? body : {}) as { keep?: unknown; expect?: unknown };
 	if (typeof keep !== "number") throw new ArtifactError("keep must be a whole number of at least 1");
-	if (expect !== undefined && !(Array.isArray(expect) && expect.every((v) => Number.isInteger(v)))) {
-		throw new ArtifactError("expect must be a list of version numbers");
+	if (!(Array.isArray(expect) && expect.every((v) => Number.isInteger(v)))) {
+		throw new ArtifactError("expect must be the list of version numbers being deleted, from the estimate");
 	}
-	const target = { keep, expect: expect as number[] | undefined };
+	const target = { keep, expect: expect as number[] };
 	return c.json(await pruneVersions(c.env, c.get("user").id, c.req.param("id"), target));
 });
 

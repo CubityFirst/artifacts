@@ -68,7 +68,7 @@ On an artifact's **Versions** tab you can delete one old version, or keep only t
 | --- | --- |
 | `GET /api/artifacts/:id/versions/delete-estimate?version=N` or `?keep=N` | Returns `{ versions, freed_bytes }`. Changes nothing. |
 | `DELETE /api/artifacts/:id/versions/:version` | Deletes one old version |
-| `POST /api/artifacts/:id/versions/prune` `{ keep, expect? }` | Deletes all but the newest `keep` versions. `expect` is the list the user confirmed: if a new version has landed since, "keep N" covers other versions, so the request gets a 409 instead. |
+| `POST /api/artifacts/:id/versions/prune` `{ keep, expect }` | Deletes all but the newest `keep` versions. `expect` (required) is the list from the estimate the user confirmed: if a new version has landed since, "keep N" covers other versions, so the request gets a 409 instead. |
 
 `pruneVersions` in `src/server/artifacts.ts` works like this:
 

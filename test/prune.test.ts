@@ -402,10 +402,14 @@ describe("dashboard API", () => {
 		expect((await dashboard(user.cookie, "DELETE", `/artifacts/${art.id}/versions/2`)).status).toBe(404);
 		expect((await dashboard(user.cookie, "DELETE", `/artifacts/${art.id}/versions/4`)).status).toBe(400);
 
-		res = await dashboard(user.cookie, "POST", `/artifacts/${art.id}/versions/prune`, { keep: 1 });
+		// "Keep N" from the dashboard must say which versions the user confirmed.
+		expect((await dashboard(user.cookie, "POST", `/artifacts/${art.id}/versions/prune`, { keep: 1 })).status).toBe(400);
+		expect((await dashboard(user.cookie, "POST", `/artifacts/${art.id}/versions/prune`, { keep: 1, expect: [3] })).status).toBe(409);
+		expect(await versionNumbers(art.id)).toEqual([4, 3, 1]);
+		res = await dashboard(user.cookie, "POST", `/artifacts/${art.id}/versions/prune`, { keep: 1, expect: [3, 1] });
 		expect(res.status).toBe(200);
 		expect(await res.json()).toEqual({ versions: [3, 1], freed_bytes: 500 });
-		expect((await dashboard(user.cookie, "POST", `/artifacts/${art.id}/versions/prune`, { keep: 0 })).status).toBe(400);
+		expect((await dashboard(user.cookie, "POST", `/artifacts/${art.id}/versions/prune`, { keep: 0, expect: [] })).status).toBe(400);
 		expect((await dashboard(user.cookie, "POST", `/artifacts/${art.id}/versions/prune`, {})).status).toBe(400);
 		expect(await versionNumbers(art.id)).toEqual([4]);
 	});
@@ -419,7 +423,7 @@ describe("dashboard API", () => {
 			.bind(art.id, Date.now() + 60_000)
 			.run();
 		expect((await dashboard(other.cookie, "DELETE", `/artifacts/${art.id}/versions/2`)).status).toBe(404);
-		expect((await dashboard(other.cookie, "POST", `/artifacts/${art.id}/versions/prune`, { keep: 1 })).status).toBe(404);
+		expect((await dashboard(other.cookie, "POST", `/artifacts/${art.id}/versions/prune`, { keep: 1, expect: [3, 2, 1] })).status).toBe(404);
 		expect((await dashboard(other.cookie, "GET", `/artifacts/${art.id}/versions/delete-estimate?keep=1`)).status).toBe(404);
 		expect((await dashboard(owner.cookie, "DELETE", `/artifacts/${art.id}/versions/2`)).status).toBe(409);
 		expect(await versionNumbers(art.id)).toEqual([4, 3, 2, 1]);

@@ -949,7 +949,9 @@ function PruneDialog({
 	else if (count === 0) what = `Nothing to delete: there are no versions older than ${kept}.`;
 	else if (estimate && count === 1) what = `v${estimate.versions[0]} is deleted for good. Only ${kept} stay.`;
 	else if (estimate) what = `${count} versions, v${estimate.versions[0]} and everything before it, are deleted for good. Only ${kept} stay.`;
+	else if (estimateFailed) what = "Couldn't load which versions this would delete, so nothing can be deleted yet. Close this and try again.";
 	else what = `Every version except ${kept} is deleted for good.`;
+	const nothingToDo = count === 0 || (single === null && estimateFailed);
 	return (
 		<ConfirmDialog
 			open={target !== null}
@@ -958,9 +960,9 @@ function PruneDialog({
 				<>
 					<p>
 						{what}
-						{count === 0 ? null : " Deleted versions don't go to Trash and can't be restored."}
+						{nothingToDo ? null : " Deleted versions don't go to Trash and can't be restored."}
 					</p>
-					{count === 0 ? null : (
+					{nothingToDo ? null : (
 						<p>
 							<strong>{space}</strong>
 						</p>
@@ -968,8 +970,8 @@ function PruneDialog({
 				</>
 			}
 			confirmLabel={single !== null ? `Delete v${single}` : count ? `Delete ${count} ${count === 1 ? "version" : "versions"}` : "Delete"}
-			// "Keep N" waits for the estimate, so what gets deleted is exactly the list shown (sent as `expect`).
-			confirmDisabled={count === 0 || (single === null && !estimate && !estimateFailed)}
+			// "Keep N" needs the estimate: what gets deleted is exactly the list shown, sent as `expect`.
+			confirmDisabled={count === 0 || (single === null && !estimate)}
 			destructive
 			onClose={onClose}
 			onConfirm={async () => {
