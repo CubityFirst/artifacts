@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, formatBytes, formatDate, KIND_LABEL, timeAgo, type TrashedArtifact } from "../api.ts";
+import { useStorage } from "../App.tsx";
 import { ConfirmDialog, Icon, kindIcon, useToast } from "../components.tsx";
 
 type Data = Awaited<ReturnType<typeof api.trash>>;
 
 export function TrashPage() {
 	const toast = useToast();
+	// Deleting for good frees storage, and restoring moves it out of the trash share; keep the sidebar in step.
+	const { refresh: refreshStorage } = useStorage();
 	const [data, setData] = useState<Data | null>(null);
 	const [items, setItems] = useState<TrashedArtifact[]>([]);
 	const [error, setError] = useState<string | null>(null);
@@ -43,6 +46,7 @@ export function TrashPage() {
 			await api.restoreFromTrash(a.id);
 			toast(`Restored "${a.title}" as private`);
 			drop(a.id);
+			refreshStorage();
 		} catch (err) {
 			toast(err instanceof Error ? err.message : "Couldn't restore", "error");
 		} finally {
@@ -167,6 +171,7 @@ export function TrashPage() {
 						await api.deleteForever(forever.id);
 						toast("Deleted forever");
 						drop(forever.id);
+						refreshStorage();
 					} catch (err) {
 						toast(err instanceof Error ? err.message : "Couldn't delete", "error");
 					}
@@ -198,6 +203,7 @@ export function TrashPage() {
 					}
 					setConfirmEmpty(false);
 					void load(0);
+					refreshStorage();
 				}}
 			/>
 		</div>

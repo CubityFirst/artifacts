@@ -300,14 +300,51 @@ function storageLimit(env: Env): number {
 	return Number.isFinite(gb) && gb > 0 ? gb * 1024 ** 3 : Number.POSITIVE_INFINITY;
 }
 
-/** Bytes this account may still add. Counts every artifact's stored_bytes, old versions and trash included. */
-async function storageBudget(env: Env, userId: string): Promise<number> {
+/** How much storage an account uses, as the dashboard shows it. */
+export interface StorageUsage {
+	/** Everything the limit counts: every artifact's stored_bytes, old versions and trash included. */
+	used_bytes: number;
+	/** The part held by artifacts that aren't in trash (all of their versions). */
+	live_bytes: number;
+	/** The part held by artifacts in trash, which is freed when they leave it. */
+	trash_bytes: number;
+	/** null when there is no limit. */
+	limit_bytes: number | null;
+}
+
+export async function storageUsage(env: Env, userId: string): Promise<StorageUsage> {
+	const row = await env.DB.prepare(
+		`SELECT COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN stored_bytes END), 0) AS live,
+		   COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN stored_bytes END), 0) AS trash
+		 FROM artifacts WHERE user_id = ?`,
+	)
+		.bind(userId)
+		.first<{ live: number; trash: number }>();
+	const live = row?.live ?? 0;
+	const trash = row?.trash ?? 0;
 	const limit = storageLimit(env);
-	if (limit === Number.POSITIVE_INFINITY) return limit;
+	return {
+		used_bytes: live + trash,
+		live_bytes: live,
+		trash_bytes: trash,
+		limit_bytes: limit === Number.POSITIVE_INFINITY ? null : limit,
+	};
+}
+
+/** Whose storage an upload counts against, and how many bytes that account may still add. */
+interface StorageBudget {
+	userId: string;
+	remaining: number;
+}
+
+/** Counts every artifact's stored_bytes, old versions and trash included. */
+async function storageBudget(env: Env, userId: string): Promise<StorageBudget> {
+	const limit = storageLimit(env);
+	if (limit === Number.POSITIVE_INFINITY) return { userId, remaining: limit };
 	const row = await env.DB.prepare(`SELECT COALESCE(SUM(stored_bytes), 0) AS n FROM artifacts WHERE user_id = ?`)
 		.bind(userId)
 		.first<{ n: number }>();
-	return Math.max(limit - (row?.n ?? 0), 0);
+	return { userId, remaining: Math.max(limit - (row?.n ?? 0), 0) };
 }
 
 /** sha256 of every file some version of this artifact refers to. */
@@ -318,10 +355,47 @@ async function knownBlobs(env: Env, artifactId: string): Promise<Set<string>> {
 	return new Set(results.map((r) => r.sha256));
 }
 
-function quotaError(env: Env) {
+/** "10 GB", "9.8 GB", "512 KB": base 1024, matching how STORAGE_LIMIT_GB is counted. */
+export function formatStorage(bytes: number): string {
+	const units = ["B", "KB", "MB", "GB", "TB"];
+	let n = bytes;
+	let i = 0;
+	// One decimal below 10 ("9.8 GB"), whole numbers otherwise ("120 MB", "512 B"); never "10.0".
+	const round = (x: number, unit: number) => (unit === 0 || x >= 10 ? Math.round(x) : Math.round(x * 10) / 10);
+	// Move up a unit when rounding would reach 1024 too, so it's "1 MB", never "1024 KB".
+	while (i < units.length - 1 && round(n, i) >= 1024) {
+		n /= 1024;
+		i++;
+	}
+	const shown = String(round(n, i));
+	return `${shown} ${units[i]}`;
+}
+
+/**
+ * The error an upload gets when it doesn't fit. It reaches assistants and scripts as well as the dashboard, so it
+ * says where the account stands and what frees space. It only names ways to free space that exist today and
+ * doesn't claim they are the only ones.
+ */
+async function quotaError(env: Env, userId: string, needed: number) {
+	const usage = await storageUsage(env, userId);
+	const limit = usage.limit_bytes ?? 0;
+	// Whole bytes: a fractional STORAGE_LIMIT_GB gives a fractional limit, and the shortfall must not round to 0.
+	const free = Math.max(Math.floor(limit - usage.used_bytes), 0);
+	// The shortfall, not "needs X with Y free": rounded, those two can read the same.
+	const short = needed - free;
+	const fit =
+		short > 0
+			? `this change needs at least ${formatStorage(short)} more than the ${formatStorage(free)} still free. `
+			: // The usage read happens after the limit check, so space may have been freed in between.
+				"this change didn't fit when it was checked, but space has been freed since, so try again. ";
+	const trash =
+		usage.trash_bytes > 0
+			? `${formatStorage(usage.trash_bytes)} of that is in the trash: emptying it at ${env.APP_ORIGIN}/trash frees that space. `
+			: "";
 	return new ArtifactError(
-		`Storage limit reached: this account can hold ${env.STORAGE_LIMIT_GB} GB, counting old versions and trash. ` +
-			"Delete artifacts or empty the trash to make room.",
+		`Storage limit reached: this account uses ${formatStorage(usage.used_bytes)} of its ${formatStorage(limit)}, ` +
+			`counting old versions and trash, and ${fit}${trash}Deleted artifacts keep counting until they are deleted for ` +
+			"good, so to make more room, delete artifacts you no longer need and then empty the trash.",
 		413,
 	);
 }
@@ -401,7 +475,7 @@ async function storeFiles(
 	artifactId: string,
 	inputs: FileInput[],
 	known: Set<string>,
-	budget: number,
+	budget: StorageBudget,
 	created: string[] = [],
 ): Promise<{ files: StoredFile[]; newBytes: number }> {
 	const seen = new Set<string>();
@@ -418,7 +492,7 @@ async function storeFiles(
 		const content_type = loaded.content_type?.trim() || contentTypeFor(path);
 		if (!known.has(sha256)) {
 			// An early answer; the limit is enforced for real when the version is committed (writeVersion).
-			if (newBytes + bytes.byteLength > budget) throw quotaError(env);
+			if (newBytes + bytes.byteLength > budget.remaining) throw await quotaError(env, budget.userId, newBytes + bytes.byteLength);
 			await env.FILES.put(blobKey(artifactId, sha256), bytes, { httpMetadata: { contentType: content_type } });
 			known.add(sha256);
 			created.push(sha256);
@@ -502,7 +576,7 @@ async function writeVersion(
 	try {
 		await env.DB.batch(statements);
 	} catch (err) {
-		if (String(err).includes("CHECK constraint failed")) throw quotaError(env);
+		if (String(err).includes("CHECK constraint failed")) throw await quotaError(env, quota.userId, quota.newBytes);
 		if (String(err).includes("UNIQUE") || String(err).includes("PRIMARY KEY")) {
 			throw new ArtifactError("The artifact was changed concurrently; fetch it again and retry", 409);
 		}

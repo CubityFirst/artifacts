@@ -15,6 +15,7 @@ import {
 	restoreVersion,
 	serializeArtifact,
 	setSharing,
+	storageUsage,
 	TRASH_TTL_MS,
 	trashArtifact,
 	updateArtifact,
@@ -64,6 +65,9 @@ api.get("/me", (c) => {
 		config: { app_origin: c.env.APP_ORIGIN, content_origin: c.env.CONTENT_ORIGIN, mcp_url: `${c.env.APP_ORIGIN}/mcp` },
 	});
 });
+
+// Its own endpoint rather than part of /me, so the dashboard can refresh it after uploads and deletes.
+api.get("/storage", async (c) => c.json(await storageUsage(c.env, c.get("user").id)));
 
 api.get("/artifacts", async (c) => {
 	const q = c.req.query();

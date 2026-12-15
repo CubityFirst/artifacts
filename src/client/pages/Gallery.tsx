@@ -9,6 +9,7 @@ import {
 	timeAgo,
 	type Visibility,
 } from "../api.ts";
+import { useStorage } from "../App.tsx";
 import { ConfirmDialog, Icon, kindIcon, Thumbnail, useToast } from "../components.tsx";
 import { Link, navigate, useLocation } from "../router.tsx";
 
@@ -34,6 +35,7 @@ export function GalleryPage() {
 	const sort = search.get("sort") ?? "updated";
 	const q = search.get("q") ?? "";
 	const toast = useToast();
+	const { refresh: refreshStorage } = useStorage();
 
 	const [query, setQuery] = useState(q);
 	const [data, setData] = useState<Awaited<ReturnType<typeof api.list>> | null>(null);
@@ -362,6 +364,8 @@ export function GalleryPage() {
 					setConfirm(false);
 					setSelected(new Set());
 					void load(0);
+					// The total stays the same, but the sidebar meter shows the trash share separately.
+					refreshStorage();
 				}}
 			/>
 		</div>
