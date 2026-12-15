@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { api, formatDate, timeAgo, type Token } from "../api.ts";
-import { useMe } from "../App.tsx";
-import { Avatar, ConfirmDialog, CopyButton, Icon, useToast } from "../components.tsx";
+import { api, formatDate, formatStorage, timeAgo, type Token } from "../api.ts";
+import { useMe, useStorage } from "../App.tsx";
+import { Avatar, ConfirmDialog, CopyButton, Icon, StorageMeter, storageLevel, useToast } from "../components.tsx";
+import { Link } from "../router.tsx";
 
 export function SettingsPage() {
 	const [fresh, setFresh] = useState<string | null>(null);
@@ -13,6 +14,8 @@ export function SettingsPage() {
 					<p className="muted">Give your AI assistants a token, then they can publish here over MCP.</p>
 				</div>
 			</header>
+			{/* First, so the sidebar's storage link lands on it without scrolling past sections that load late. */}
+			<Storage />
 			<Tokens onCreated={setFresh} />
 			<Connect token={fresh} />
 			<UploadApi token={fresh} />
@@ -296,6 +299,74 @@ function UploadApi({ token }: { token: string | null }) {
 					</pre>
 				</div>
 			))}
+		</section>
+	);
+}
+
+function Storage() {
+	const { usage, failed, refresh } = useStorage();
+	const limit = usage?.limit_bytes ?? null;
+	const level = usage ? storageLevel(usage) : null;
+	return (
+		<section className="section" id="storage" aria-labelledby="storage-title">
+			<div className="section-head">
+				<h2 id="storage-title">Storage</h2>
+				<p className="muted">
+					{limit === null
+						? "Every version of every artifact counts, including the ones in trash."
+						: `Each account can store ${formatStorage(limit)}. Every version of every artifact counts, including the ones in trash, and uploads that don't fit are refused.`}
+				</p>
+			</div>
+			{!usage && failed ? (
+				<div className="row" role="alert">
+					<span className="muted">Couldn't load your storage use.</span>
+					<button type="button" className="btn btn-sm" onClick={refresh}>
+						Try again
+					</button>
+				</div>
+			) : !usage ? (
+				<p className="muted" aria-busy="true">
+					Loading…
+				</p>
+			) : (
+				<div className={`storage-panel storage-${level === "over" ? "full" : (level ?? "ok")}`}>
+					<p className="storage-total">
+						<strong>{formatStorage(usage.used_bytes)}</strong>
+						{limit === null ? " used" : ` of ${formatStorage(limit)} used`}
+						<span className="muted">, including old versions and trash</span>
+					</p>
+					{limit === null ? null : <StorageMeter usage={usage} limit={limit} />}
+					<ul className="storage-legend">
+						<li>
+							{limit === null ? null : <span className="storage-swatch storage-swatch-live" aria-hidden="true" />}
+							Artifacts, with all their versions <strong>{formatStorage(usage.live_bytes)}</strong>
+						</li>
+						<li>
+							{limit === null ? null : <span className="storage-swatch storage-swatch-trash" aria-hidden="true" />}
+							Trash <strong>{formatStorage(usage.trash_bytes)}</strong>
+						</li>
+					</ul>
+					{level === "warn" || level === "full" || level === "over" ? (
+						<p className={`note note-warn${level === "warn" ? "" : " note-danger"}`} role="status">
+							{level === "over"
+								? "Storage is full, so uploads with new files are refused. "
+								: level === "full"
+									? "Storage is almost full, so new uploads may not fit. "
+									: "Storage is filling up. "}
+							{usage.trash_bytes > 0
+								? `Emptying the trash frees ${formatStorage(usage.trash_bytes)}. Deleted artifacts keep counting until they're deleted for good.`
+								: "Deleted artifacts keep counting until they're deleted for good, so delete what you no longer need, then empty the trash."}
+						</p>
+					) : null}
+					{usage.trash_bytes > 0 ? (
+						<div>
+							<Link href="/trash" className="btn btn-sm">
+								<Icon name="trash" size={15} /> Review trash
+							</Link>
+						</div>
+					) : null}
+				</div>
+			)}
 		</section>
 	);
 }

@@ -26,6 +26,8 @@ An agent can undo its own delete over MCP: `list_artifacts` with `trash: true` l
 
 **Temporary** artifacts (`temporary` on publish, `--temp` in the CLI) are for one-off hand-offs such as a `.zip`: they are shared by link and expire after 7 days unless `expires_in_days` says otherwise. The link stops working the moment it expires (every request checks `expires_at`); the hourly cron then moves the artifact to Trash, where the usual 30 days apply. Removing the expiry, or turning off "Move the artifact to trash when the link expires", keeps it. A temporary artifact restored from Trash after its expiry stays.
 
+Each account has a storage limit (`STORAGE_LIMIT_GB` in `cloudflare.config.ts`, 10 GB by default, `0` for none). It counts every version of every artifact, including the trash: each distinct file once per artifact (`stored_bytes`). The dashboard's sidebar and Settings page show usage from `GET /api/storage` (used, limit, and the live/trash split), with a meter that warns from 80%. An upload that doesn't fit gets a 413 that says how much is used, how much more it needs, and what frees space.
+
 The D1 schema is applied automatically by the Worker on first request (`src/server/db.ts`).
 
 ## Sign-in: cubityfir.st (OIDC)

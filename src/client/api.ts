@@ -71,6 +71,18 @@ export interface Me {
 	config: { app_origin: string; content_origin: string; mcp_url: string };
 }
 
+/** What counts against the account's storage limit. */
+export interface StorageUsage {
+	/** Everything the limit counts, old versions and trash included. */
+	used_bytes: number;
+	/** Artifacts that aren't in trash, with all of their versions. */
+	live_bytes: number;
+	/** Artifacts in trash; freed when they're deleted for good. */
+	trash_bytes: number;
+	/** null = no limit. */
+	limit_bytes: number | null;
+}
+
 export interface Token {
 	id: string;
 	name: string;
@@ -119,6 +131,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 export const api = {
 	me: () => request<Me>("GET", "/me"),
+	storage: () => request<StorageUsage>("GET", "/storage"),
 	list: (params: Record<string, string | number | undefined>) => {
 		const qs = new URLSearchParams();
 		for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") qs.set(k, String(v));
@@ -175,6 +188,22 @@ export function formatBytes(n: number): string {
 	if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
 	if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
 	return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+/** "10 GB", "3.2 GB", "512 KB": shorter than formatBytes, for storage totals and the limit. Matches the server's wording. */
+export function formatStorage(bytes: number): string {
+	const units = ["B", "KB", "MB", "GB", "TB"];
+	let n = bytes;
+	let i = 0;
+	// One decimal below 10 ("9.8 GB"), whole numbers otherwise ("120 MB", "512 B"); never "10.0".
+	const round = (x: number, unit: number) => (unit === 0 || x >= 10 ? Math.round(x) : Math.round(x * 10) / 10);
+	// Move up a unit when rounding would reach 1024 too, so it's "1 MB", never "1024 KB".
+	while (i < units.length - 1 && round(n, i) >= 1024) {
+		n /= 1024;
+		i++;
+	}
+	const shown = String(round(n, i));
+	return `${shown} ${units[i]}`;
 }
 
 const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });

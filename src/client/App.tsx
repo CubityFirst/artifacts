@@ -1,6 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { ApiError, api, type Me } from "./api.ts";
-import { Avatar, Icon } from "./components.tsx";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, api, formatStorage, type Me, type StorageUsage } from "./api.ts";
+import { Avatar, Icon, StorageMeter, storageLevel } from "./components.tsx";
 import { AdminPage } from "./pages/Admin.tsx";
 import { DetailPage } from "./pages/Detail.tsx";
 import { GalleryPage } from "./pages/Gallery.tsx";
@@ -10,6 +10,14 @@ import { Link, match, useLocation } from "./router.tsx";
 
 const MeContext = createContext<Me | null>(null);
 export const useMe = () => useContext(MeContext)!;
+
+/** The account's storage use, shared by the sidebar and Settings. null until the first load. */
+const StorageContext = createContext<{ usage: StorageUsage | null; failed: boolean; refresh: () => void }>({
+	usage: null,
+	failed: false,
+	refresh: () => {},
+});
+export const useStorage = () => useContext(StorageContext);
 
 export function App() {
 	const [me, setMe] = useState<Me | null | undefined>(undefined);
@@ -100,6 +108,7 @@ function Shell() {
 	const name = me.user.name || me.user.email || "Account";
 	const onDetail = match("/a/:id", pathname) !== null;
 	const [collapsed, toggleSidebar] = useSidebarCollapsed(onDetail);
+	const storage = useStorageUsage(pathname);
 
 	let page: React.ReactNode;
 	let params: Record<string, string> | null;
@@ -116,84 +125,145 @@ function Shell() {
 	];
 
 	return (
-		<div className={collapsed ? "shell collapsed" : "shell"}>
-			<aside className="sidebar" id="sidebar">
-				<div className="sidebar-head">
-					<Link href="/" className="brand" title={collapsed ? "Artifacts" : undefined}>
-						<img src="/icon.svg" alt="" width={26} height={26} />
-						<span>Artifacts</span>
-					</Link>
-					<button
-						type="button"
-						className="icon-btn sidebar-toggle"
-						aria-controls="sidebar"
-						aria-expanded={!collapsed}
-						aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-						title={`${collapsed ? "Expand" : "Collapse"} sidebar ([)`}
-						onClick={toggleSidebar}
-					>
-						<Icon name="sidebar" />
-					</button>
-				</div>
-				<nav aria-label="Main">
-					{nav.map((n) => (
-						<Link
-							key={n.href}
-							href={n.href}
-							className="nav-item"
-							aria-current={n.active ? "page" : undefined}
-							title={collapsed ? n.label : undefined}
-						>
-							<Icon name={n.icon} />
-							<span>{n.label}</span>
+		<StorageContext.Provider value={storage}>
+			<div className={collapsed ? "shell collapsed" : "shell"}>
+				<aside className="sidebar" id="sidebar">
+					<div className="sidebar-head">
+						<Link href="/" className="brand" title={collapsed ? "Artifacts" : undefined}>
+							<img src="/icon.svg" alt="" width={26} height={26} />
+							<span>Artifacts</span>
 						</Link>
-					))}
-					<div className="nav-sep" />
-					<Link
-						href="/settings"
-						className="nav-item"
-						aria-current={pathname === "/settings" ? "page" : undefined}
-						title={collapsed ? "Connect & settings" : undefined}
-					>
-						<Icon name="plug" />
-						<span>Connect &amp; settings</span>
-					</Link>
-					{me.user.is_admin ? (
-						<Link
-							href="/admin"
-							className="nav-item"
-							aria-current={pathname === "/admin" ? "page" : undefined}
-							title={collapsed ? "Admin" : undefined}
+						<button
+							type="button"
+							className="icon-btn sidebar-toggle"
+							aria-controls="sidebar"
+							aria-expanded={!collapsed}
+							aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+							title={`${collapsed ? "Expand" : "Collapse"} sidebar ([)`}
+							onClick={toggleSidebar}
 						>
-							<Icon name="shield" />
-							<span>Admin</span>
-						</Link>
-					) : null}
-				</nav>
-				<div className="sidebar-user">
-					<span className="sidebar-avatar" title={collapsed ? name : undefined}>
-						<Avatar name={name} src={me.user.picture} size={30} />
-					</span>
-					<div className="sidebar-user-text">
-						<strong>{me.user.name || me.user.email}</strong>
-						{me.user.name && me.user.email ? <span>{me.user.email}</span> : null}
+							<Icon name="sidebar" />
+						</button>
 					</div>
-					<button
-						type="button"
-						className="icon-btn"
-						aria-label="Sign out"
-						title="Sign out"
-						onClick={async () => {
-							window.location.href = await api.logout();
-						}}
-					>
-						<Icon name="logout" />
-					</button>
-				</div>
-			</aside>
-			<div className="main">{page}</div>
-		</div>
+					<nav aria-label="Main">
+						{nav.map((n) => (
+							<Link
+								key={n.href}
+								href={n.href}
+								className="nav-item"
+								aria-current={n.active ? "page" : undefined}
+								title={collapsed ? n.label : undefined}
+							>
+								<Icon name={n.icon} />
+								<span>{n.label}</span>
+							</Link>
+						))}
+						<div className="nav-sep" />
+						<Link
+							href="/settings"
+							className="nav-item"
+							aria-current={pathname === "/settings" ? "page" : undefined}
+							title={collapsed ? "Connect & settings" : undefined}
+						>
+							<Icon name="plug" />
+							<span>Connect &amp; settings</span>
+						</Link>
+						{me.user.is_admin ? (
+							<Link
+								href="/admin"
+								className="nav-item"
+								aria-current={pathname === "/admin" ? "page" : undefined}
+								title={collapsed ? "Admin" : undefined}
+							>
+								<Icon name="shield" />
+								<span>Admin</span>
+							</Link>
+						) : null}
+					</nav>
+					{storage.usage ? <SidebarStorage usage={storage.usage} /> : null}
+					<div className="sidebar-user">
+						<span className="sidebar-avatar" title={collapsed ? name : undefined}>
+							<Avatar name={name} src={me.user.picture} size={30} />
+						</span>
+						<div className="sidebar-user-text">
+							<strong>{me.user.name || me.user.email}</strong>
+							{me.user.name && me.user.email ? <span>{me.user.email}</span> : null}
+						</div>
+						<button
+							type="button"
+							className="icon-btn"
+							aria-label="Sign out"
+							title="Sign out"
+							onClick={async () => {
+								window.location.href = await api.logout();
+							}}
+						>
+							<Icon name="logout" />
+						</button>
+					</div>
+				</aside>
+				<div className="main">{page}</div>
+			</div>
+		</StorageContext.Provider>
 	);
+}
+
+/** Sidebar labels. Short, so they fit beside "9.8 GB of 10 GB" in the sidebar's width. */
+const SIDEBAR_STORAGE_LABEL = { ok: "Storage", warn: "Filling up", full: "Almost full", over: "Storage full" };
+
+/** A compact usage line above the account, so the limit isn't a surprise. Links to the details in Settings. */
+function SidebarStorage({ usage }: { usage: StorageUsage }) {
+	const limit = usage.limit_bytes;
+	const level = storageLevel(usage);
+	return (
+		<Link href="/settings" className={`sidebar-storage storage-${level === "over" ? "full" : (level ?? "ok")}`}>
+			<span className="sidebar-storage-text">
+				<span>{SIDEBAR_STORAGE_LABEL[level ?? "ok"]}</span>
+				<span className="muted">
+					{limit === null ? `${formatStorage(usage.used_bytes)} used` : `${formatStorage(usage.used_bytes)} of ${formatStorage(limit)}`}
+				</span>
+			</span>
+			{limit === null ? null : <StorageMeter usage={usage} limit={limit} decorative />}
+		</Link>
+	);
+}
+
+/**
+ * Loads storage use, and loads it again on every page change and when the tab regains focus: uploads from
+ * assistants and scripts happen outside the dashboard. Pages that free space call `refresh` themselves.
+ */
+function useStorageUsage(pathname: string) {
+	const [usage, setUsage] = useState<StorageUsage | null>(null);
+	const [failed, setFailed] = useState(false);
+	const latest = useRef(0);
+	const refresh = useCallback(() => {
+		const call = ++latest.current;
+		// Ignore answers that arrive out of order. A failed refresh keeps the last known figures; `failed` lets
+		// Settings say so instead of loading forever when there are none.
+		api.storage().then(
+			(u) => {
+				if (call !== latest.current) return;
+				setUsage(u);
+				setFailed(false);
+			},
+			() => call === latest.current && setFailed(true),
+		);
+	}, []);
+	useEffect(refresh, [pathname, refresh]);
+	useEffect(() => {
+		// Switching tabs only fires visibilitychange; coming back from another app while the tab stayed visible only
+		// fires focus.
+		const onVisible = () => {
+			if (document.visibilityState === "visible") refresh();
+		};
+		document.addEventListener("visibilitychange", onVisible);
+		window.addEventListener("focus", refresh);
+		return () => {
+			document.removeEventListener("visibilitychange", onVisible);
+			window.removeEventListener("focus", refresh);
+		};
+	}, [refresh]);
+	return useMemo(() => ({ usage, failed, refresh }), [usage, failed, refresh]);
 }
 
 // The artifact page defaults to the icon rail so the preview gets the room; other pages default to the full

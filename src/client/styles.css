@@ -448,6 +448,46 @@ textarea.input {
 	font-size: 12px;
 	color: var(--muted);
 }
+/* Storage line above the account. It takes the free space above it, so the account stays at the bottom. */
+.sidebar-storage {
+	margin-top: auto;
+	display: grid;
+	gap: 7px;
+	padding: 8px 10px;
+	border-radius: var(--radius-sm);
+	color: var(--fg-2);
+	font-size: 12.5px;
+	text-decoration: none;
+}
+.sidebar-storage:hover {
+	background: var(--surface-2);
+	color: var(--fg);
+}
+.sidebar-storage + .sidebar-user {
+	margin-top: 0;
+}
+.sidebar-storage-text {
+	display: flex;
+	justify-content: space-between;
+	gap: 8px;
+}
+.sidebar-storage-text span {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.sidebar-storage-text .muted {
+	flex: none;
+	font-variant-numeric: tabular-nums;
+}
+.sidebar-storage.storage-warn .sidebar-storage-text span:first-child {
+	color: var(--warn);
+	font-weight: 600;
+}
+.sidebar-storage.storage-full .sidebar-storage-text span:first-child {
+	color: var(--danger);
+	font-weight: 600;
+}
 .avatar {
 	display: inline-grid;
 	place-items: center;
@@ -1315,6 +1355,10 @@ textarea.input {
 	background: var(--warn-soft);
 	color: var(--warn);
 }
+.note-danger {
+	background: var(--danger-soft);
+	color: var(--danger);
+}
 .note-temp {
 	display: flex;
 	align-items: center;
@@ -1607,6 +1651,43 @@ textarea.input {
 	line-height: 1.6;
 	background: var(--surface-2);
 }
+.storage-panel {
+	display: grid;
+	gap: 10px;
+}
+.storage-total {
+	margin: 0;
+	font-size: 15px;
+	font-variant-numeric: tabular-nums;
+}
+.storage-panel .storage-meter {
+	height: 10px;
+}
+.storage-legend {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px 22px;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	font-size: 13px;
+	color: var(--fg-2);
+}
+.storage-legend li {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.storage-legend strong {
+	color: var(--fg);
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+}
+.storage-swatch {
+	width: 10px;
+	height: 10px;
+	border-radius: 3px;
+}
 .profile {
 	display: flex;
 	flex-wrap: wrap;
@@ -1832,6 +1913,38 @@ textarea.input {
 	}
 }
 
+/* Storage meter: live artifacts, then trash in a lighter shade of the same colour. Amber, then red, near the limit. */
+.storage-meter {
+	display: flex;
+	height: 6px;
+	border-radius: 999px;
+	background: var(--sunken);
+	overflow: hidden;
+}
+.storage-meter span {
+	flex: none;
+	min-width: 0;
+}
+.storage-meter-live,
+.storage-swatch-live {
+	background: var(--fg-2);
+}
+.storage-meter-trash,
+.storage-swatch-trash {
+	background: var(--fg-2);
+	opacity: 0.38;
+}
+.storage-warn .storage-meter-live,
+.storage-warn .storage-meter-trash,
+.storage-warn .storage-swatch {
+	background: var(--warn);
+}
+.storage-full .storage-meter-live,
+.storage-full .storage-meter-trash,
+.storage-full .storage-swatch {
+	background: var(--danger);
+}
+
 /* Responsive -------------------------------------------------------------- */
 
 /* Collapsed sidebar: an icon rail on desktop. Labels stay in the accessibility tree, just clipped. */
@@ -1863,6 +1976,13 @@ textarea.input {
 		overflow: hidden;
 		clip-path: inset(50%);
 		white-space: nowrap;
+	}
+	/* The rail has no room for it; the account goes back to the bottom. */
+	.collapsed .sidebar-storage {
+		display: none;
+	}
+	.collapsed .sidebar-storage + .sidebar-user {
+		margin-top: auto;
 	}
 	.collapsed .sidebar-user {
 		flex-direction: column;
@@ -1931,6 +2051,7 @@ textarea.input {
 		flex: none;
 	}
 	.nav-sep,
+	.sidebar-storage,
 	.sidebar-user-text {
 		display: none;
 	}

@@ -8,7 +8,7 @@ import {
 	useRef,
 	useState,
 } from "react";
-import type { Artifact, Kind } from "./api.ts";
+import { type Artifact, formatStorage, type Kind, type StorageUsage } from "./api.ts";
 
 // Icons ------------------------------------------------------------------------
 
@@ -439,6 +439,52 @@ export function Thumbnail({ artifact }: { artifact: Artifact }) {
 				<span>{artifact.entry.split("/").pop()}</span>
 			</div>
 			{content}
+		</div>
+	);
+}
+
+// Storage meter ---------------------------------------------------------------------
+
+/** Share of the limit at which the meter turns amber, then red. Uploads start failing at 1. */
+const STORAGE_WARN = 0.8;
+const STORAGE_FULL = 0.95;
+
+/** "full" is almost full; "over" means nothing more fits (usage can pass the limit if the limit is lowered). */
+export type StorageLevel = "ok" | "warn" | "full" | "over";
+
+/** null when the account has no limit. */
+export function storageLevel(usage: StorageUsage): StorageLevel | null {
+	if (usage.limit_bytes === null) return null;
+	const share = usage.used_bytes / usage.limit_bytes;
+	return share >= 1 ? "over" : share >= STORAGE_FULL ? "full" : share >= STORAGE_WARN ? "warn" : "ok";
+}
+
+/**
+ * Used storage against the limit, with trash as its own lighter segment so it's clear how much emptying it would
+ * free. Only for accounts with a limit. `decorative` hides it from screen readers where text beside it already
+ * says the same, so they don't hear the figures twice.
+ */
+export function StorageMeter({ usage, limit, decorative }: { usage: StorageUsage; limit: number; decorative?: boolean }) {
+	// Over the limit, the bar is all used, still split between live and trash in proportion.
+	const scale = Math.max(limit, usage.used_bytes);
+	const pct = (n: number) => `${(n / scale) * 100}%`;
+	const used = Math.min(usage.used_bytes / limit, 1);
+	const level = storageLevel(usage);
+	const className = `storage-meter storage-${level === "over" ? "full" : (level ?? "ok")}`;
+	const a11y = decorative
+		? { "aria-hidden": true }
+		: {
+				role: "meter",
+				"aria-label": "Storage used",
+				"aria-valuemin": 0,
+				"aria-valuemax": 100,
+				"aria-valuenow": Math.round(used * 100),
+				"aria-valuetext": `${formatStorage(usage.used_bytes)} of ${formatStorage(limit)} used`,
+			};
+	return (
+		<div className={className} {...a11y}>
+			<span className="storage-meter-live" style={{ width: pct(usage.live_bytes) }} />
+			<span className="storage-meter-trash" style={{ width: pct(usage.trash_bytes) }} />
 		</div>
 	);
 }
