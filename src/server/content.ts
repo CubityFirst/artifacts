@@ -1,4 +1,4 @@
-import { type ArtifactRow, type ContentToken, type FileRow, blobKey } from "./artifacts.ts";
+import { type ArtifactRow, type ContentToken, type FileRow, blobKey, listFiles } from "./artifacts.ts";
 import { signToken, verifyPassword, verifyToken } from "./crypto.ts";
 import { kindFor } from "./mime.ts";
 import {
@@ -12,11 +12,15 @@ import {
 	renderTooLarge,
 } from "./render.ts";
 import { beginAttempt, recordFailure, recordSuccess } from "./throttle.ts";
+import { zipLength, zipStream } from "./zip.ts";
 
 /**
  * The content origin. It never sets cookies: access is either a public slug URL
  * (/<slug>/...) or a signed capability URL (/t/<token>/...), which is how owners
  * preview private artifacts and how visitors continue after entering a password.
+ *
+ * `<base>/?zip=1` downloads the whole artifact as a .zip. It is handled after exactly the same access checks
+ * as the files themselves, so a zip is available precisely when the artifact's entry page would be.
  */
 export async function handleContent(request: Request, env: Env): Promise<Response> {
 	const url = new URL(request.url);
@@ -51,7 +55,7 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 		if (token.p && art.expires_at !== null && art.expires_at <= Date.now()) {
 			return renderMessage("This link has expired", "The owner set it to stop working. Ask them for a new link if you still need it.", 410);
 		}
-		return serveFile(request, env, art, token.v || art.current_version, rest(segments, 3), { privateCache: true });
+		return serve(request, env, art, token.v || art.current_version, rest(segments, 3), { privateCache: true, base });
 	}
 
 	const slug = segments[1];
@@ -67,7 +71,9 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 		return renderMessage("This link has expired", "The owner set it to stop working. Ask them for a new link if you still need it.", 410);
 	}
 	if (art.visibility === "password") {
-		const action = `/${slug}/`;
+		// A zip link carries through the password form, so the archive downloads once the password is in.
+		const then = url.searchParams.has("zip") ? "?zip=1" : "";
+		const action = `/${slug}/${then}`;
 		if (request.method === "POST") {
 			const form = await request.formData().catch(() => null);
 			const password = form?.get("password");
@@ -97,12 +103,24 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 				e: Math.min(Date.now() + 12 * 60 * 60 * 1000, art.expires_at ?? Number.POSITIVE_INFINITY),
 				p: 1,
 			} satisfies ContentToken);
-			return Response.redirect(`${url.origin}/t/${token}/`, 303);
+			return Response.redirect(`${url.origin}/t/${token}/${then}`, 303);
 		}
 		return renderPasswordGate(action);
 	}
 	if (request.method === "POST") return new Response("Method not allowed", { status: 405 });
-	return serveFile(request, env, art, art.current_version, rest(segments, 2), { privateCache: false });
+	return serve(request, env, art, art.current_version, rest(segments, 2), { privateCache: false, base: `/${slug}/` });
+}
+
+interface ServeOptions {
+	privateCache: boolean;
+	/** The artifact's root on this origin, `/<slug>/` or `/t/<token>/`. */
+	base: string;
+}
+
+/** Past the access checks: the zip of the whole artifact at its root, otherwise a file. */
+function serve(request: Request, env: Env, art: ArtifactRow, version: number, path: string, opts: ServeOptions) {
+	if (path === "" && new URL(request.url).searchParams.has("zip")) return serveZip(request, env, art, version, opts);
+	return serveFile(request, env, art, version, path, opts);
 }
 
 function rest(segments: string[], from: number): string {
@@ -130,7 +148,7 @@ async function serveFile(
 	art: ArtifactRow,
 	version: number,
 	path: string,
-	opts: { privateCache: boolean },
+	opts: ServeOptions,
 ): Promise<Response> {
 	const url = new URL(request.url);
 	const isEntry = path === "";
@@ -174,6 +192,16 @@ async function serveFile(
 					? "media"
 					: null;
 		if (viewer) {
+			// Text viewers offer the whole artifact next to the single file, when there is more than that one file.
+			const fileCount =
+				version === art.current_version
+					? art.file_count
+					: ((
+							await env.DB.prepare(`SELECT file_count FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
+								.bind(art.id, version)
+								.first<{ file_count: number }>()
+						)?.file_count ?? 0);
+			const zipHref = fileCount > 1 ? `${opts.base}?zip=1` : undefined;
 			let html: string;
 			if (viewer === "media") {
 				html = renderMedia(art.title, kind, file.path, file.content_type, rawHref, file.size);
@@ -187,8 +215,8 @@ async function serveFile(
 				// Long Markdown shows as source: parsing it takes many times more memory than escaping it does.
 				html =
 					kind === "markdown" && file.size <= MAX_MARKDOWN_BYTES
-						? renderMarkdown(art.title, text, file.path, rawHref)
-						: renderCode(art.title, file.path, text, rawHref);
+						? renderMarkdown(art.title, text, file.path, rawHref, zipHref)
+						: renderCode(art.title, file.path, text, rawHref, zipHref);
 			}
 			return new Response(request.method === "HEAD" ? null : html, {
 				headers: { ...COMMON_HEADERS, "content-type": "text/html; charset=utf-8", "cache-control": cacheControl },
@@ -225,6 +253,67 @@ async function serveFile(
 	}
 	headers.set("content-length", String(file.size));
 	return new Response(request.method === "HEAD" ? null : obj.body, { headers });
+}
+
+/**
+ * The whole artifact version as a .zip, streamed from R2 one file at a time (see zip.ts). The file list is read
+ * once up front, so the archive is one consistent version even if a new one is published mid-download.
+ */
+async function serveZip(request: Request, env: Env, art: ArtifactRow, version: number, opts: ServeOptions): Promise<Response> {
+	if (request.method !== "GET" && request.method !== "HEAD") {
+		return new Response("Method not allowed", { status: 405, headers: { ...COMMON_HEADERS, allow: "GET, HEAD" } });
+	}
+	const row = await env.DB.prepare(`SELECT created_at FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
+		.bind(art.id, version)
+		.first<{ created_at: number }>();
+	if (!row) return renderMessage("Not found", "This version of the artifact doesn't exist.", 404);
+	const files = await listFiles(env, art.id, version);
+	const entries = files.map((f) => ({
+		name: f.path,
+		size: f.size,
+		// Files don't keep their own times; the version's publish time is when these bytes became this version.
+		modified: row.created_at,
+		open: async () => (await env.FILES.get(blobKey(art.id, f.sha256)))?.body ?? null,
+	}));
+	const length = zipLength(entries);
+	const headers = new Headers({
+		...COMMON_HEADERS,
+		"content-type": "application/zip",
+		"content-disposition": attachment(zipFilename(art.title)),
+		"cache-control": opts.privateCache ? "private, no-cache" : "public, no-cache",
+		// Known before any file is read, so browsers can show the download's progress.
+		"content-length": String(length),
+	});
+	if (request.method === "HEAD") return new Response(null, { headers });
+	// FixedLengthStream holds the body to that length: the download fails rather than end short or run over
+	// if the archive somehow doesn't come out at the computed size.
+	return new Response(zipStream(entries).pipeThrough(new FixedLengthStream(length)), { headers });
+}
+
+/**
+ * The artifact's title as a download name: no path separators, characters Windows refuses, control or
+ * bidirectional-override characters (which can disguise an extension), or trailing dots; at most 100 characters.
+ */
+export function zipFilename(title: string): string {
+	// Titles are cut at 200 UTF-16 units, which can split an emoji and leave half of it, a lone surrogate that
+	// encodeURIComponent refuses. toWellFormed turns it into U+FFFD.
+	let name = title
+		.toWellFormed()
+		.normalize("NFC")
+		.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>:"/\\|?*]+/gu, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	name = Array.from(name).slice(0, 100).join("").replace(/^[. ]+|[. ]+$/g, "");
+	// Device names that Windows won't let a file have, with or without an extension. It reads ¹²³ as digits here.
+	if (/^(con|prn|aux|nul|com[\d¹²³]|lpt[\d¹²³])(\.|$)/i.test(name)) name = `_${name}`;
+	return `${name || "artifact"}.zip`;
+}
+
+/** Content-Disposition for a download: a UTF-8 name for current browsers, and an ASCII stand-in for the rest. */
+function attachment(name: string): string {
+	const ascii = name.replace(/[^\x20-\x7e]|[%"\\]/g, "_");
+	const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+	return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
 async function findFile(env: Env, artifactId: string, version: number, path: string): Promise<FileRow | null> {

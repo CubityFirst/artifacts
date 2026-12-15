@@ -37,15 +37,21 @@ const BAR_CSS = `
 .bar a:hover{border-color:var(--muted)}
 `;
 
-/** Thin file bar shared by the text viewers: filename, then Raw and Download. */
-function fileBar(path: string, rawHref: string) {
+/** The viewer header's links: Raw and Download for this file, then the whole artifact as a .zip when it has other files. */
+function fileLinks(rawHref: string, zipHref?: string) {
 	const raw = escapeHtml(rawHref);
-	return `<header class="bar"><span class="name">${escapeHtml(path)}</span><a href="${raw}">Raw</a><a href="${raw}&amp;download=1">Download</a></header>`;
+	const zip = zipHref ? `<a href="${escapeHtml(zipHref)}" title="Download every file in this artifact">Download all (.zip)</a>` : "";
+	return `<a href="${raw}">Raw</a><a href="${raw}&amp;download=1">Download</a>${zip}`;
 }
 
-export function renderMarkdown(title: string, markdown: string, path: string, rawHref: string): string {
+/** Thin file bar shared by the text viewers: filename, then the download links. */
+function fileBar(path: string, rawHref: string, zipHref?: string) {
+	return `<header class="bar"><span class="name">${escapeHtml(path)}</span>${fileLinks(rawHref, zipHref)}</header>`;
+}
+
+export function renderMarkdown(title: string, markdown: string, path: string, rawHref: string, zipHref?: string): string {
 	const html = marked.parse(markdown, { gfm: true, async: false }) as string;
-	return page(title, BAR_CSS + PROSE_CSS, `${fileBar(path, rawHref)}<main>${html}</main>`);
+	return page(title, BAR_CSS + PROSE_CSS, `${fileBar(path, rawHref, zipHref)}<main>${html}</main>`);
 }
 
 const HLJS = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0";
@@ -89,7 +95,7 @@ function parseCsv(text: string, sep: string): string[][] | null {
 
 /** CSV/TSV as a readable table (first row as header, numbers right-aligned); Raw keeps the exact file.
  * Returns null when the table would be too large to render, so the caller falls back to the code view. */
-function renderTable(title: string, path: string, text: string, rawHref: string, sep: string): string | null {
+function renderTable(title: string, path: string, text: string, rawHref: string, sep: string, zipHref?: string): string | null {
 	const parsed = parseCsv(text, sep);
 	if (!parsed) return null;
 	const [head = [], ...rows] = parsed;
@@ -99,7 +105,6 @@ function renderTable(title: string, path: string, text: string, rawHref: string,
 	const cols = Array.from({ length: width }, (_, c) => c);
 	const numeric = cols.map((c) => rows.length > 0 && rows.every((r) => !r[c] || /^-?[\d.,]+%?$/.test(r[c]!)));
 	const cell = (v: string, c: number, tag: string) => `<${tag}${numeric[c] ? ' class="n"' : ""}>${escapeHtml(v)}</${tag}>`;
-	const raw = escapeHtml(rawHref);
 	const css = `
 header{position:sticky;top:0;left:0;z-index:2;display:flex;gap:6px;align-items:center;padding:8px 12px 8px 16px;border-bottom:1px solid var(--line);background:var(--bg);font:13px ui-monospace,Menlo,Consolas,monospace;color:var(--muted)}
 header .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg)}header .meta{font:12px ui-sans-serif,system-ui,sans-serif;margin-right:6px}
@@ -112,15 +117,15 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}tr:hover td{backgro
 	return page(
 		title,
 		css,
-		`<header><span class="name">${escapeHtml(path)}</span><span class="meta">${rows.length} rows · ${width} columns</span><a href="${raw}">Raw</a><a href="${raw}&amp;download=1">Download</a></header>
+		`<header><span class="name">${escapeHtml(path)}</span><span class="meta">${rows.length} rows · ${width} columns</span>${fileLinks(rawHref, zipHref)}</header>
 <div class="wrap"><table><thead><tr>${cols.map((c) => cell(head[c] ?? "", c, "th")).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${cols.map((c) => cell(r[c] ?? "", c, "td")).join("")}</tr>`).join("")}</tbody></table></div>`,
 	);
 }
 
-export function renderCode(title: string, path: string, text: string, rawHref: string): string {
+export function renderCode(title: string, path: string, text: string, rawHref: string, zipHref?: string): string {
 	const ext = path.split(".").pop()?.toLowerCase() ?? "";
 	if ((ext === "csv" || ext === "tsv") && text.length < 2_000_000) {
-		const table = renderTable(title, path, text, rawHref, ext === "tsv" ? "\t" : ",");
+		const table = renderTable(title, path, text, rawHref, ext === "tsv" ? "\t" : ",", zipHref);
 		if (table) return table;
 	}
 	const css = `
@@ -139,7 +144,7 @@ pre code.hljs{background:none;padding:0}
 	return page(
 		title,
 		css,
-		`<header><span class="name">${escapeHtml(path)}</span><span class="meta">${text.split("\n").length} lines</span><a href="${escapeHtml(rawHref)}">Raw</a><a href="${escapeHtml(rawHref)}&amp;download=1">Download</a></header>
+		`<header><span class="name">${escapeHtml(path)}</span><span class="meta">${text.split("\n").length} lines</span>${fileLinks(rawHref, zipHref)}</header>
 <pre><code class="language-${escapeHtml(ext)}">${escapeHtml(text)}</code></pre>`,
 		head,
 	);
