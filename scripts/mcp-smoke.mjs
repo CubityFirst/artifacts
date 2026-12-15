@@ -168,6 +168,20 @@ const after = await tool("list_artifacts", {});
 assert.equal(after.total, 0);
 step("delete_artifact → links 404, library empty");
 
+// Undo a delete: trash lists it, restore brings it back private with the old link still dead
+const trash = await tool("list_artifacts", { trash: true });
+const trashed = trash.items.find((a) => a.id === md.id);
+assert.ok(trashed?.deleted_at && trashed.purge_at);
+const restored = await tool("restore_artifact", { id: md.id });
+assert.equal(restored.visibility, "private");
+assert.equal(restored.url, null);
+assert.match(restored.note, /private/);
+assert.equal((await fetch(md.url)).status, 404);
+assert.ok((await tool("list_artifacts", {})).items.some((a) => a.id === md.id));
+assert.match((await tool("restore_artifact", { id: md.id })).error, /not in trash/);
+await tool("delete_artifact", { id: md.id });
+step("list_artifacts trash → restore_artifact → private, old link still 404");
+
 const unauth = await fetch(`${APP}/mcp`, { method: "POST", headers: { authorization: "Bearer art_invalidinvalidinvalid00" } });
 assert.equal(unauth.status, 401);
 step("bad token → 401");

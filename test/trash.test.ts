@@ -15,6 +15,7 @@ import {
 	setSharing,
 	TRASH_TTL_MS,
 	trashArtifact,
+	trashExpired,
 	updateArtifact,
 } from "../src/server/artifacts.ts";
 import { sessionCookieName } from "../src/server/auth.ts";
@@ -265,6 +266,147 @@ describe("dashboard and MCP deletes move to trash", () => {
 		expect((await mcp(token, "update_artifact", { id: art.id, title: "x" })).isError).toBe(true);
 		expect((await mcp(token, "set_artifact_sharing", { id: art.id, visibility: "link" })).isError).toBe(true);
 		expect((await mcp(token, "delete_artifact", { id: art.id })).isError).toBe(true);
+	});
+});
+
+describe("MCP trash: list_artifacts trash and restore_artifact", () => {
+	async function mcpRequest(token: string, method: string, params: Record<string, unknown>) {
+		const res = await call(
+			new Request(`${env.APP_ORIGIN}/mcp`, {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${token}`,
+					"content-type": "application/json",
+					accept: "application/json, text/event-stream",
+				},
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+			}),
+		);
+		return (await res.json()) as { result: Record<string, unknown> };
+	}
+
+	it("lists only this user's trash, newest first, with deleted and purge times", async () => {
+		const user = await newUser();
+		const other = await newUser();
+		const { token } = await createToken(env, user.id, "test");
+		const live = await publish(user.id, { title: "Live" });
+		const older = await publish(user.id, { title: "Older" });
+		const newer = await publish(user.id, { title: "Newer" });
+		const theirs = await publish(other.id, { title: "Theirs" });
+		for (const a of [older, newer]) await trashArtifact(env, user.id, a.id);
+		await trashArtifact(env, other.id, theirs.id);
+		const olderAt = Date.now() - 2 * DAY;
+		await backdate(older.id, olderAt);
+
+		const res = await mcp(token, "list_artifacts", { trash: true });
+		expect(res.isError).toBe(false);
+		const body = JSON.parse(res.text) as { total: number; offset: number; items: Record<string, unknown>[] };
+		expect(body.total).toBe(2);
+		expect(body.items.map((i) => i.id)).toEqual([newer.id, older.id]);
+		expect(body.items[1]).toEqual({
+			id: older.id,
+			title: "Older",
+			kind: "html",
+			deleted_at: new Date(olderAt).toISOString(),
+			purge_at: new Date(olderAt + TRASH_TTL_MS).toISOString(),
+		});
+		expect(body.items.some((i) => i.id === live.id || i.id === theirs.id)).toBe(false);
+
+		const page = JSON.parse((await mcp(token, "list_artifacts", { trash: true, limit: 1, offset: 1 })).text);
+		expect(page).toMatchObject({ total: 2, offset: 1, items: [{ id: older.id }] });
+		// The normal listing is unchanged by the new flag.
+		expect(JSON.parse((await mcp(token, "list_artifacts", { trash: false })).text).total).toBe(1);
+	});
+
+	it("refuses query or kind with trash rather than ignoring them", async () => {
+		const user = await newUser();
+		const { token } = await createToken(env, user.id, "test");
+		for (const extra of [{ query: "x" }, { kind: "html" }]) {
+			const res = await mcp(token, "list_artifacts", { trash: true, ...extra });
+			expect(res.isError).toBe(true);
+			expect(res.text).toMatch(/can't be combined with trash/);
+		}
+	});
+
+	it("restores a deleted artifact as private, says so, and its old link stays dead", async () => {
+		const user = await newUser();
+		const { token } = await createToken(env, user.id, "test");
+		const art = await publish(user.id);
+		expect((await content(`/${art.slug}/`)).status).toBe(200);
+		await mcp(token, "delete_artifact", { id: art.id });
+
+		const res = await mcp(token, "restore_artifact", { id: art.id });
+		expect(res.isError).toBe(false);
+		const body = JSON.parse(res.text);
+		expect(body).toMatchObject({ id: art.id, visibility: "private", url: null, version: 1 });
+		expect(body.note).toMatch(/private/);
+		expect(body.note).toMatch(/stopped working/);
+		expect(body.note).not.toMatch(/temporary|expiry/);
+		expect((await row(art.id))!.deleted_at).toBeNull();
+		expect((await content(`/${art.slug}/`)).status).toBe(404);
+		expect(JSON.parse((await mcp(token, "list_artifacts", { trash: true })).text).total).toBe(0);
+		expect(JSON.parse((await mcp(token, "list_artifacts", {})).text).items[0].id).toBe(art.id);
+		expect((await mcp(token, "get_artifact", { id: art.id })).isError).toBe(false);
+
+		// Already restored: nothing to undo.
+		const again = await mcp(token, "restore_artifact", { id: art.id });
+		expect(again).toMatchObject({ isError: true, text: expect.stringMatching(/not in trash/) });
+	});
+
+	it("won't restore someone else's artifact or a live one", async () => {
+		const owner = await newUser();
+		const intruder = await newUser();
+		const { token } = await createToken(env, intruder.id, "test");
+		const trashed = await publish(owner.id);
+		await trashArtifact(env, owner.id, trashed.id);
+		const live = await publish(intruder.id);
+
+		expect((await mcp(token, "restore_artifact", { id: trashed.id })).isError).toBe(true);
+		expect((await row(trashed.id))!.deleted_at).toBeTypeOf("number");
+		expect((await mcp(token, "restore_artifact", { id: live.id })).text).toMatch(/not in trash/);
+		expect((await mcp(token, "restore_artifact", { id: "nope" })).isError).toBe(true);
+	});
+
+	it("warns when a restored artifact is still temporary, or its sharing has already expired", async () => {
+		const user = await newUser();
+		const { token } = await createToken(env, user.id, "test");
+		const pending = await publish(user.id, { temporary: true });
+		await trashArtifact(env, user.id, pending.id);
+		const kept = JSON.parse((await mcp(token, "restore_artifact", { id: pending.id })).text);
+		expect(kept.delete_on_expiry).toBe(true);
+		expect(kept.note).toContain(`stops working at ${new Date(pending.expires_at!).toISOString()}`);
+		expect(kept.note).toContain("moves back to trash within the hour after");
+
+		// An expiry past Date's range (the dashboard API accepts any finite future time) must not turn a
+		// successful restore into an error.
+		const far = await publish(user.id, { temporary: true });
+		await env.DB.prepare(`UPDATE artifacts SET expires_at = ? WHERE id = ?`).bind(9e15, far.id).run();
+		await trashArtifact(env, user.id, far.id);
+		const farBack = await mcp(token, "restore_artifact", { id: far.id });
+		expect(farBack.isError).toBe(false);
+		expect(JSON.parse(farBack.text).note).toContain("stops working when it expires");
+
+		// What the hourly sweep leaves behind: trashed at expiry, delete_on_expiry cleared, expiry in the past.
+		const swept = await publish(user.id, { temporary: true });
+		await env.DB.prepare(`UPDATE artifacts SET expires_at = ? WHERE id = ?`).bind(Date.now() - 1000, swept.id).run();
+		await trashExpired(env);
+		expect((await row(swept.id))!.deleted_at).toBeTypeOf("number");
+		const back = JSON.parse((await mcp(token, "restore_artifact", { id: swept.id })).text);
+		expect(back.delete_on_expiry).toBe(false);
+		expect(back.note).toMatch(/expiry has passed/);
+		expect(back.note).not.toMatch(/moves back to trash/);
+	});
+
+	it("advertises the restore path in the tool list", async () => {
+		const user = await newUser();
+		const { token } = await createToken(env, user.id, "test");
+		const { result } = await mcpRequest(token, "tools/list", {});
+		const tools = result.tools as { name: string; description: string; inputSchema: { properties: Record<string, unknown> } }[];
+		const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+		expect(byName.restore_artifact.description).toMatch(/private/);
+		expect(byName.delete_artifact.description).toMatch(/restore_artifact/);
+		expect(byName.delete_artifact.description).not.toMatch(/dashboard/);
+		expect(byName.list_artifacts.inputSchema.properties).toHaveProperty("trash");
 	});
 });
 

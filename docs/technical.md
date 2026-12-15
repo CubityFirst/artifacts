@@ -20,6 +20,8 @@ Every change creates a new version. Files are content-addressed per artifact in 
 
 Deleting (from the dashboard or MCP) moves an artifact to **Trash**. Its links stop working at once, and it's hidden everywhere else. From Trash you can restore it, which brings it back private, or delete it forever. The hourly cron deletes anything that has been in trash for 30 days.
 
+An agent can undo its own delete over MCP: `list_artifacts` with `trash: true` lists trashed artifacts (id, title, kind, `deleted_at`, `purge_at`), and `restore_artifact` brings one back. Like a dashboard restore, it comes back private with its old links dead, and the tool result says so, so the agent can tell the user. Listing trash is a flag on `list_artifacts` rather than a tool of its own because every tool's schema is sent to the client in every session.
+
 **Temporary** artifacts (`temporary` on publish, `--temp` in the CLI) are for one-off hand-offs such as a `.zip`: they are shared by link and expire after 7 days unless `expires_in_days` says otherwise. The link stops working the moment it expires (every request checks `expires_at`); the hourly cron then moves the artifact to Trash, where the usual 30 days apply. Removing the expiry, or turning off "Move the artifact to trash when the link expires", keeps it. A temporary artifact restored from Trash after its expiry stays.
 
 The D1 schema is applied automatically by the Worker on first request (`src/server/db.ts`).
