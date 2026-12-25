@@ -348,7 +348,7 @@ describe("the write lock", () => {
 	it("a delete that outlived its lock changes nothing", async () => {
 		const user = await newUser();
 		const art = await history(user.id);
-		// Expire the lock between the delete taking it and its transaction, by stalling the first D1 batch.
+		// Expire the lock between the delete taking it and its transaction. Before the batch that takes it, this does nothing.
 		const db = new Proxy(env.DB, {
 			get(target, prop) {
 				if (prop === "batch") {

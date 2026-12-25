@@ -7,7 +7,9 @@ import {
 	getOwnedArtifact,
 	listFiles,
 	listVersions,
+	pruneVersions,
 	restoreVersion,
+	trashArtifact,
 	updateArtifact,
 } from "../src/server/artifacts.ts";
 import { randomId } from "../src/server/crypto.ts";
@@ -28,34 +30,50 @@ const withBindings = (over: Record<string, unknown>): Env =>
 
 const text = (n: number, ch: string) => ch.repeat(n);
 
-/** `env` whose database runs `before` ahead of every batch and counts its round trips; a batch is one. */
-function watched(before: () => Promise<unknown> = async () => {}, over: Record<string, unknown> = {}) {
+/**
+ * `env` whose database runs `beforeCommit` ahead of the batch that commits a version, and counts its round trips (a
+ * batch is one) and waits (trips made at the same time are one).
+ */
+function watched(beforeCommit: () => Promise<unknown> = async () => {}, over: Record<string, unknown> = {}) {
 	const raw = new WeakMap<object, D1PreparedStatement>();
-	const seen = { trips: 0 };
-	const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+	const commits = new WeakSet<object>();
+	const seen = { trips: 0, waits: 0 };
+	let running = 0;
+	const trip = async <T>(run: () => Promise<T>): Promise<T> => {
+		seen.trips++;
+		if (running++ === 0) seen.waits++;
+		try {
+			// Long enough for trips meant to run together to overlap.
+			await scheduler.wait(2);
+			return await run();
+		} finally {
+			running--;
+		}
+	};
+	const wrap = (statement: D1PreparedStatement, commit: boolean): D1PreparedStatement => {
 		const proxy = new Proxy(statement, {
 			get(target, prop) {
 				const value = Reflect.get(target, prop);
 				if (typeof value !== "function") return value;
 				return (...args: unknown[]) => {
-					if (prop === "bind") return wrap(value.apply(target, args));
-					seen.trips++;
-					return value.apply(target, args);
+					if (prop === "bind") return wrap(value.apply(target, args), commit);
+					return trip(() => value.apply(target, args));
 				};
 			},
 		});
 		raw.set(proxy, statement);
+		if (commit) commits.add(proxy);
 		return proxy;
 	};
 	const db = new Proxy(env.DB, {
 		get(target, prop) {
-			if (prop === "prepare") return (sql: string) => wrap(target.prepare(sql));
+			if (prop === "prepare") return (sql: string) => wrap(target.prepare(sql), sql.includes("INTO artifact_versions"));
 			if (prop === "batch") {
-				return async (statements: D1PreparedStatement[]) => {
-					seen.trips++;
-					await before();
-					return target.batch(statements.map((s) => raw.get(s) ?? s));
-				};
+				return (statements: D1PreparedStatement[]) =>
+					trip(async () => {
+						if (statements.some((s) => commits.has(s))) await beforeCommit();
+						return target.batch(statements.map((s) => raw.get(s) ?? s));
+					});
 			}
 			const value = Reflect.get(target, prop);
 			return typeof value === "function" ? value.bind(target) : value;
@@ -64,12 +82,17 @@ function watched(before: () => Promise<unknown> = async () => {}, over: Record<s
 	return { bindings: withBindings({ DB: db, ...over }), seen };
 }
 
+const lockHolder = async (id: string) =>
+	(await env.DB.prepare(`SELECT holder FROM artifact_write_locks WHERE artifact_id = ?`).bind(id).first<{ holder: string }>())?.holder;
+
 /** Everything a failed change must leave as it was. */
 async function snapshot(userId: string, id: string) {
 	const guards = await env.DB.prepare(
 		`SELECT (SELECT COUNT(*) FROM storage_guard) + (SELECT COUNT(*) FROM tag_guard) + (SELECT COUNT(*) FROM write_lock_guard) AS n`,
 	).first<{ n: number }>();
 	expect(guards!.n).toBe(0);
+	// A lock left behind would refuse every change for the next 15 minutes.
+	expect(await lockHolder(id)).toBeUndefined();
 	const art = await getOwnedArtifact(env, userId, id);
 	return {
 		art,
@@ -141,21 +164,23 @@ describe("reads before a change", () => {
 		const trips = async (run: (bindings: Env) => Promise<unknown>) => {
 			const { bindings, seen } = watched();
 			await run(bindings);
-			return seen.trips;
+			return [seen.trips, seen.waits];
 		};
 		const a = { path: "a.txt", content: "one" };
 		const b = { path: "b.txt", content: "b" };
-		expect(await trips((e) => createArtifact(e, user, { files: [a] }))).toBe(2);
+		expect(await trips((e) => createArtifact(e, user, { files: [a] }))).toEqual([2, 2]);
 		const { id } = await createArtifact(env, user, { files: [a, b] });
-		// Ownership, lock, re-read and unlock are 4 of each count below.
-		expect(await trips((e) => updateArtifact(e, user, id, { files: [{ ...a, content: "two" }] }))).toBe(8);
-		expect(await trips((e) => updateArtifact(e, user, id, { files: [{ ...a, content: "3" }, b], replace_all: true }))).toBe(7);
-		expect(await trips((e) => updateArtifact(e, user, id, { entry: "b.txt", files: [] }))).toBe(6);
-		expect(await trips((e) => editArtifactFile(e, user, id, "a.txt", [{ old_str: "3", new_str: "4" }], {}))).toBe(8);
-		// An edit that doesn't apply stops after reading the file list.
+		// Each is [trips, waits]. Taking the lock reads the artifact, and the commit releases it: 2 of each count below.
+		expect(await trips((e) => updateArtifact(e, user, id, { files: [{ ...a, content: "two" }] }))).toEqual([5, 3]);
+		expect(await trips((e) => updateArtifact(e, user, id, { files: [{ ...a, content: "3" }, b], replace_all: true }))).toEqual([4, 3]);
+		// Without files, the artifact is read first to see whether anything needs a new version.
+		expect(await trips((e) => updateArtifact(e, user, id, { entry: "b.txt", files: [] }))).toEqual([4, 4]);
+		expect(await trips((e) => updateArtifact(e, user, id, { title: "New" }))).toEqual([3, 3]);
+		expect(await trips((e) => editArtifactFile(e, user, id, "a.txt", [{ old_str: "3", new_str: "4" }], {}))).toEqual([5, 4]);
+		// An edit that doesn't apply stops after reading the file list, and releases the lock itself.
 		const missing = (e: Env) => editArtifactFile(e, user, id, "a.txt", [{ old_str: "x", new_str: "y" }], {});
-		expect(await trips((e) => expect(missing(e)).rejects.toThrow("Edit 1: old_str not found in a.txt"))).toBe(5);
-		expect(await trips((e) => restoreVersion(e, user, id, 1))).toBe(7);
+		expect(await trips((e) => expect(missing(e)).rejects.toThrow("Edit 1: old_str not found in a.txt"))).toEqual([3, 3]);
+		expect(await trips((e) => restoreVersion(e, user, id, 1))).toEqual([4, 3]);
 	});
 
 	it("restoring a missing version is a 404 that changes nothing", async () => {
@@ -164,6 +189,69 @@ describe("reads before a change", () => {
 		const before = await snapshot(user, id);
 		await expect(restoreVersion(env, user, id, 7)).rejects.toMatchObject({ status: 404, message: "Version 7 not found" });
 		expect(await snapshot(user, id)).toEqual(before);
+	});
+});
+
+describe("who may take the lock", () => {
+	const file = { path: "a.txt", content: "new" };
+	const edit = [{ old_str: "a", new_str: "b" }];
+	const changes: Record<string, (user: string, id: string) => Promise<unknown>> = {
+		update: (user, id) => updateArtifact(env, user, id, { files: [file] }),
+		"entry change": (user, id) => updateArtifact(env, user, id, { entry: "b.txt" }),
+		edit: (user, id) => editArtifactFile(env, user, id, "a.txt", edit, {}),
+		restore: (user, id) => restoreVersion(env, user, id, 1),
+		"delete of a version": (user, id) => pruneVersions(env, user, id, { version: 1 }),
+	};
+	const newArtifact = async (user: string) =>
+		(await createArtifact(env, user, { files: [{ path: "a.txt", content: "a" }, { path: "b.txt", content: "b" }] })).id;
+	const hold = (id: string, expiresAt: number) =>
+		env.DB.prepare(`INSERT INTO artifact_write_locks (artifact_id, holder, expires_at) VALUES (?, 'someone-else', ?)`).bind(id, expiresAt).run();
+
+	for (const [name, change] of Object.entries(changes)) {
+		it(`${name}: nobody but the owner of a live artifact can add, replace or expire its lock`, async () => {
+			const owner = await newUser();
+			const stranger = await newUser();
+			const theirs = await newArtifact(owner);
+			const trashed = await newArtifact(owner);
+			await trashArtifact(env, owner, trashed);
+			for (const [user, id] of [[stranger, theirs], [owner, trashed]] as const) {
+				const notFound = { status: 404, message: `Artifact ${id} not found` };
+				await expect(change(user, id)).rejects.toMatchObject(notFound);
+				expect(await lockHolder(id)).toBeUndefined();
+				// An expired lock is free to take, but only for the owner. A running one doesn't turn the 404 into a 409.
+				for (const expiresAt of [1, Date.now() + 60_000]) {
+					await hold(id, expiresAt);
+					await expect(change(user, id)).rejects.toMatchObject(notFound);
+					expect(await lockHolder(id)).toBe("someone-else");
+					await env.DB.prepare(`DELETE FROM artifact_write_locks WHERE artifact_id = ?`).bind(id).run();
+				}
+			}
+		});
+	}
+
+	it("answers not found, then bad input, then a change in progress", async () => {
+		const owner = await newUser();
+		const stranger = await newUser();
+		const id = await newArtifact(owner);
+		await hold(id, Date.now() + 60_000);
+		const badInput: [string, (user: string) => Promise<unknown>][] = [
+			["path", (user) => updateArtifact(env, user, id, { files: [file], entry: "../x" })],
+			["path", (user) => updateArtifact(env, user, id, { entry: "../x" })],
+			["Tag", (user) => updateArtifact(env, user, id, { files: [file], tags: ["a,b"] })],
+			["Tag", (user) => updateArtifact(env, user, id, { tags: ["a,b"] })],
+			// The entry is checked before the tags.
+			["path", (user) => updateArtifact(env, user, id, { files: [file], entry: "../x", tags: ["a,b"] })],
+			["path", (user) => editArtifactFile(env, user, id, "../x", edit, {})],
+		];
+		for (const [message, change] of badInput) {
+			await expect(change(stranger)).rejects.toMatchObject({ status: 404, message: `Artifact ${id} not found` });
+			await expect(change(owner)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(new RegExp(message, "i")) });
+		}
+		const busy = { status: 409, message: "Another change to this artifact is in progress; try again in a moment" };
+		for (const change of Object.values(changes)) await expect(change(owner, id)).rejects.toMatchObject(busy);
+		// A path inside the change is only looked at once it holds the lock.
+		await expect(updateArtifact(env, owner, id, { files: [{ ...file, path: "../x" }] })).rejects.toMatchObject(busy);
+		expect(await lockHolder(id)).toBe("someone-else");
 	});
 });
 

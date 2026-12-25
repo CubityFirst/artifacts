@@ -124,13 +124,29 @@ export function blobKey(artifactId: string, sha256: string) {
 // ---------------------------------------------------------------------------
 // Reading
 
+function selectOwnedArtifact(env: Env, userId: string, id: string) {
+	return env.DB.prepare(`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE id = ? AND user_id = ? AND deleted_at IS NULL`).bind(id, userId);
+}
+
+function artifactNotFound(id: string) {
+	return new ArtifactError(`Artifact ${id} not found`, 404);
+}
+
 /** A live (not trashed) artifact of this user; trashed ones are "not found" to every read, edit and sharing path. */
 export async function getOwnedArtifact(env: Env, userId: string, id: string): Promise<ArtifactRow> {
-	const row = await env.DB.prepare(`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE id = ? AND user_id = ? AND deleted_at IS NULL`)
-		.bind(id, userId)
-		.first<ArtifactRow>();
-	if (!row) throw new ArtifactError(`Artifact ${id} not found`, 404);
+	const row = await selectOwnedArtifact(env, userId, id).first<ArtifactRow>();
+	if (!row) throw artifactNotFound(id);
 	return row;
+}
+
+/** Runs `check` on a change's input. If it throws, "not found" still comes first, as it does for valid input. */
+async function checkInput<T>(env: Env, userId: string, id: string, check: () => T): Promise<T> {
+	try {
+		return check();
+	} catch (err) {
+		await getOwnedArtifact(env, userId, id);
+		throw err;
+	}
 }
 
 export async function listFiles(env: Env, artifactId: string, version: number): Promise<FileRow[]> {
@@ -439,6 +455,11 @@ interface WriteLock {
 	 * holds the lock when the batch runs; the second clears the guard row again.
 	 */
 	fence(): [D1PreparedStatement, D1PreparedStatement];
+	/**
+	 * Runs a D1 batch that gives the lock up as its last step. Only for a change with nothing left to do once it
+	 * commits. If the batch fails the lock is still held, so the caller can clean up under it.
+	 */
+	commitAndRelease<T>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]>;
 }
 
 /** A batch fenced with WriteLock.fence() failed because the lock had expired and might belong to someone else. */
@@ -449,7 +470,8 @@ function lockLost(err: unknown) {
 const LOCK_LOST_MESSAGE = "This change took too long and another change to the artifact started; try again";
 
 /**
- * Runs `fn` as the only file-changing update of this artifact; a second one gets a 409 straight away.
+ * Runs `fn` as the only file-changing update of this artifact, with the artifact's row as it is under the lock; a
+ * second one gets a 409 straight away.
  *
  * An upload writes its blobs before its version is committed and removes them again if that fails. Blob keys
  * are the content's hash, so two uploads of the same new bytes share a key: without the lock, one that fails
@@ -458,22 +480,33 @@ const LOCK_LOST_MESSAGE = "This change took too long and another change to the a
  * it. So every path that commits a version from existing blobs, or removes blobs, runs under this lock. The lock
  * is a row with an expiry, so a request that dies frees it. Because it can expire under a slow request, the D1
  * transactions that commit a version or delete versions re-check it inside the transaction (`fence`), and blob
- * deletes re-check it first (`held`). Check ownership before calling: otherwise anyone could hold up someone
- * else's artifact.
+ * deletes re-check it first (`held`). Taking the lock is also the ownership check: the insert selects from the
+ * user's live artifacts, so nobody can hold up, or take over an expired lock on, one that isn't theirs or is in trash.
  */
-async function withWriteLock<T>(env: Env, artifactId: string, fn: (lock: WriteLock) => Promise<T>): Promise<T> {
+async function withWriteLock<T>(
+	env: Env,
+	userId: string,
+	artifactId: string,
+	fn: (lock: WriteLock, art: ArtifactRow) => Promise<T>,
+): Promise<T> {
 	const holder = randomId(16);
 	const now = Date.now();
-	const row = await env.DB.prepare(
-		`INSERT INTO artifact_write_locks (artifact_id, holder, expires_at) VALUES (?1, ?2, ?3)
-		 ON CONFLICT (artifact_id) DO UPDATE SET holder = ?2, expires_at = ?3 WHERE expires_at <= ?4
-		 RETURNING holder`,
-	)
-		.bind(artifactId, holder, now + WRITE_LOCK_MS, now)
-		.first<{ holder: string }>();
-	if (row?.holder !== holder) {
+	const [locked, owned] = (await env.DB.batch([
+		env.DB.prepare(
+			`INSERT INTO artifact_write_locks (artifact_id, holder, expires_at)
+			 SELECT id, ?3, ?4 FROM artifacts WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL
+			 ON CONFLICT (artifact_id) DO UPDATE SET holder = ?3, expires_at = ?4 WHERE artifact_write_locks.expires_at <= ?5
+			 RETURNING holder`,
+		).bind(artifactId, userId, holder, now + WRITE_LOCK_MS, now),
+		selectOwnedArtifact(env, userId, artifactId),
+	])) as [D1Result<{ holder: string }>, D1Result<ArtifactRow>];
+	const art = owned.results[0];
+	if (!art) throw artifactNotFound(artifactId);
+	if (locked.results[0]?.holder !== holder) {
 		throw new ArtifactError("Another change to this artifact is in progress; try again in a moment", 409);
 	}
+	const release = env.DB.prepare(`DELETE FROM artifact_write_locks WHERE artifact_id = ? AND holder = ?`).bind(artifactId, holder);
+	let released = false;
 	const lock: WriteLock = {
 		held: async (marginMs = 0) =>
 			!!(await env.DB.prepare(`SELECT 1 FROM artifact_write_locks WHERE artifact_id = ? AND holder = ? AND expires_at > ?`)
@@ -486,14 +519,19 @@ async function withWriteLock<T>(env: Env, artifactId: string, fn: (lock: WriteLo
 			).bind(artifactId, holder, Date.now()),
 			env.DB.prepare(`DELETE FROM write_lock_guard`),
 		],
+		commitAndRelease: async <T>(statements: D1PreparedStatement[]) => {
+			const results = await env.DB.batch<T>([...statements, release]);
+			// Only now: a failed batch rolled the release back too.
+			released = true;
+			return results;
+		},
 	};
 	try {
-		return await fn(lock);
+		return await fn(lock, art);
 	} finally {
-		await env.DB.prepare(`DELETE FROM artifact_write_locks WHERE artifact_id = ? AND holder = ?`)
-			.bind(artifactId, holder)
-			.run()
-			.catch((err) => console.error(`Releasing the write lock on artifact ${artifactId} failed:`, err));
+		if (!released) {
+			await release.run().catch((err) => console.error(`Releasing the write lock on artifact ${artifactId} failed:`, err));
+		}
 	}
 }
 
@@ -600,7 +638,10 @@ async function writeVersion(
 	around: { before?: D1PreparedStatement[]; after?: D1PreparedStatement[] },
 	/** Whose storage this version counts against, and how many bytes it adds. */
 	quota: { userId: string; newBytes: number },
-	/** The artifact's write lock, for any version but the first of a new artifact (whose id nobody else knows yet). */
+	/**
+	 * The artifact's write lock, for any version but the first of a new artifact (whose id nobody else knows yet).
+	 * The commit releases it.
+	 */
 	lock?: WriteLock,
 ): Promise<ArtifactRow> {
 	const limit = storageLimit(env);
@@ -641,7 +682,7 @@ async function writeVersion(
 		...(unfence ? [unfence] : []),
 	);
 	try {
-		const results = await env.DB.batch<ArtifactRow>(statements);
+		const results = await (lock ? lock.commitAndRelease<ArtifactRow>(statements) : env.DB.batch<ArtifactRow>(statements));
 		return results[rowAt]!.results[0]!;
 	} catch (err) {
 		if (lockLost(err)) throw new ArtifactError(LOCK_LOST_MESSAGE, 409);
@@ -758,16 +799,19 @@ export interface UpdateInput {
 
 /** Creates a new version from the current one plus the given changes. */
 export async function updateArtifact(env: Env, userId: string, id: string, input: UpdateInput): Promise<ArtifactRow> {
-	const art = await getOwnedArtifact(env, userId, id);
+	const { entry, cleanedTags } = await checkInput(env, userId, id, () => ({
+		entry: input.entry === undefined ? undefined : normalizePath(input.entry),
+		cleanedTags: input.tags === undefined ? undefined : cleanTags(input.tags),
+	}));
 	const changesFiles = (input.files?.length ?? 0) > 0 || (input.delete_paths?.length ?? 0) > 0 || input.replace_all;
-	const changesEntry = input.entry !== undefined && normalizePath(input.entry) !== art.entry;
-	const cleanedTags = input.tags === undefined ? undefined : cleanTags(input.tags);
+	// Changing files always takes the lock, which reads the artifact. Otherwise read it to see if a new version is needed.
+	const art = changesFiles ? null : await getOwnedArtifact(env, userId, id);
 	// Tag writes skip a trashed artifact exactly when the write they're batched with does, so an artifact trashed
 	// mid-update gets all of the change or none of it.
 	const tagWrites = (includeTrash: boolean) =>
 		cleanedTags === undefined ? [] : tagStatements(env.DB, userId, [id], { set: cleanedTags }, { includeTrash });
 
-	if (!changesFiles && !changesEntry) {
+	if (art && (entry === undefined || entry === art.entry)) {
 		// Metadata-only update: no new version. Retagging alone is filing, not editing, so it leaves updated_at.
 		const touches = input.title !== undefined || input.description !== undefined || input.tags === undefined;
 		const update = env.DB.prepare(`UPDATE artifacts SET title = ?, description = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`).bind(
@@ -785,9 +829,7 @@ export async function updateArtifact(env: Env, userId: string, id: string, input
 		return getOwnedArtifact(env, userId, id);
 	}
 
-	return withWriteLock(env, id, async (lock) => {
-		// Read it again now that no other upload can commit a version underneath this one.
-		const current = await getOwnedArtifact(env, userId, id);
+	return withWriteLock(env, userId, id, async (lock, current) => {
 		const created: string[] = [];
 		try {
 			const uploads = input.files ?? [];
@@ -816,7 +858,7 @@ async function commitVersion(
 	art: ArtifactRow,
 	files: StoredFile[],
 	input: { entry?: string; title?: string; description?: string; message?: string; source?: string; model?: string },
-	/** The artifact's write lock, which the caller holds. The version only commits if it is still held. */
+	/** The artifact's write lock, which the caller holds. The version only commits if it is still held, and releases it. */
 	lock: WriteLock,
 	/** Bytes of files this version adds that the artifact did not hold before. */
 	newBytes = 0,
@@ -867,10 +909,8 @@ export async function editArtifactFile(
 	edits: TextEdit[],
 	meta: { message?: string; source?: string; model?: string },
 ): Promise<ArtifactRow> {
-	await getOwnedArtifact(env, userId, id);
-	const target = normalizePath(path);
-	return withWriteLock(env, id, async (lock) => {
-		const art = await getOwnedArtifact(env, userId, id);
+	const target = await checkInput(env, userId, id, () => normalizePath(path));
+	return withWriteLock(env, userId, id, async (lock, art) => {
 		const files = await listFiles(env, id, art.current_version);
 		const file = files.find((f) => f.path === target);
 		if (!file) throw new ArtifactError(`No file "${target}" in artifact ${id}`, 404);
@@ -922,11 +962,9 @@ export async function restoreVersion(
 	version: number,
 	meta: { message?: string; source?: string; model?: string } = {},
 ): Promise<ArtifactRow> {
-	await getOwnedArtifact(env, userId, id);
 	// Under the lock, so the old version can't be deleted (with its blobs) between reading its files and
 	// committing a new version that points at them.
-	return withWriteLock(env, id, async (lock) => {
-		const art = await getOwnedArtifact(env, userId, id);
+	return withWriteLock(env, userId, id, async (lock, art) => {
 		const [v, files] = await Promise.all([
 			env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
 				.bind(id, version)
@@ -1010,9 +1048,7 @@ export async function estimatePrune(env: Env, userId: string, id: string, target
  * links to a deleted version, and restoring it, then fail with "not found".
  */
 export async function pruneVersions(env: Env, userId: string, id: string, target: PruneTarget): Promise<PruneResult> {
-	await getOwnedArtifact(env, userId, id);
-	return withWriteLock(env, id, async (lock) => {
-		const art = await getOwnedArtifact(env, userId, id);
+	return withWriteLock(env, userId, id, async (lock, art) => {
 		const versions = await versionsToPrune(env, art, target);
 		if ("expect" in target && target.expect && JSON.stringify(target.expect) !== JSON.stringify(versions)) {
 			throw new ArtifactError("The version history changed since you looked. Check what will be deleted and confirm again.", 409);
