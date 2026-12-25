@@ -4,7 +4,6 @@ import { deleteUserData, purgeTrash, trashExpired } from "./artifacts.ts";
 import { type AppEnv, authRoutes, sessionMiddleware } from "./auth.ts";
 import { handleContent } from "./content.ts";
 import { ensureSchema, getMeta, setMeta } from "./db.ts";
-import { handleMcp } from "./mcp.ts";
 import { prunePasswordAttempts } from "./throttle.ts";
 import { backfillThumbnails } from "./thumbnails.ts";
 import { upload } from "./upload.ts";
@@ -15,7 +14,8 @@ app.use("/api/*", sessionMiddleware);
 app.use("/auth/*", sessionMiddleware);
 app.route("/auth", authRoutes);
 app.route("/api", api);
-app.all("/mcp", (c) => handleMcp(c.req.raw, c.env, c.executionCtx as ExecutionContext));
+// Loaded on demand: the MCP library is most of the bundle, and only this route needs it.
+app.all("/mcp", async (c) => (await import("./mcp.ts")).handleMcp(c.req.raw, c.env, c.executionCtx as ExecutionContext));
 app.route("/v1", upload);
 app.get("/healthz", (c) => c.text("ok"));
 app.all("/assets/:file{.*}", async (c) => builtAsset(await c.env.ASSETS.fetch(c.req.raw)));
