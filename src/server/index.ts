@@ -18,6 +18,7 @@ app.route("/api", api);
 app.all("/mcp", (c) => handleMcp(c.req.raw, c.env, c.executionCtx as ExecutionContext));
 app.route("/v1", upload);
 app.get("/healthz", (c) => c.text("ok"));
+app.all("/assets/:file{.*}", async (c) => builtAsset(await c.env.ASSETS.fetch(c.req.raw)));
 // Everything else is the dashboard SPA (static assets, with index.html as the fallback).
 app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 
@@ -25,6 +26,18 @@ app.onError((err, c) => {
 	console.error("Unhandled error:", err);
 	return c.json({ error: "Something went wrong" }, 500);
 });
+
+/**
+ * The dashboard's own JS and CSS. Vite puts a content hash in every name under /assets/, so browsers may keep them.
+ * A missing file comes back as index.html with a 200 (the SPA fallback); caching that would break the dashboard for a
+ * year, so it becomes a 404. This is why the rule can't live in a `_headers` file, which matches by path alone.
+ */
+function builtAsset(res: Response): Response {
+	const type = res.headers.get("content-type");
+	if (res.status !== 200 || !type) return res;
+	if (/^text\/html\b/i.test(type)) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
+	return withHeaders(res, { "cache-control": "public, max-age=31536000, immutable" });
+}
 
 const HSTS = { "strict-transport-security": "max-age=31536000" };
 
