@@ -123,7 +123,7 @@ const TRASH_DAYS = Math.round(TRASH_TTL_MS / (24 * 60 * 60 * 1000));
 const TAGS = z.array(z.string());
 
 function ok(data: unknown) {
-	return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
+	return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
 }
 
 /** Only errors written for callers are passed on; anything unexpected is logged and reported without its details. */
