@@ -633,7 +633,9 @@ function checkPassword(password: string | undefined): string {
 
 /** A password only goes with password visibility. */
 function checkPasswordUsed(password: string | undefined, visibility: Visibility) {
-	if (password && visibility !== "password") throw new ArtifactError('To use a password, set visibility to "password"');
+	if (password && visibility !== "password") {
+		throw new ArtifactError('A password only works with visibility "password". Set that, or leave the password out');
+	}
 }
 
 function checkTotals(files: StoredFile[]) {

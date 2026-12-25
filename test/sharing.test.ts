@@ -175,7 +175,7 @@ describe("sharing requests", () => {
 		});
 		return !((await res.json()) as { result: { isError?: boolean } }).result.isError;
 	}
-	function upload(fields: Record<string, string>) {
+	function upload(fields: Record<string, string | File>) {
 		const body = new FormData();
 		body.append("file", new File(["a"], "a.txt"));
 		for (const [name, value] of Object.entries(fields)) body.append(name, value);
@@ -193,6 +193,14 @@ describe("sharing requests", () => {
 			}
 			expect(await row(art.id)).toEqual(before);
 		}
+	});
+
+	it("keep a password share as it is when switched away with a password", async () => {
+		const art = await publish({ visibility: "password", password: PASSWORD });
+		for (const visibility of ["private", "link"]) {
+			expect((await share(art.id, { visibility, password: "another one" })).status).toBe(400);
+		}
+		expect(await row(art.id)).toMatchObject({ visibility: "password", password_hash: art.password_hash, share_epoch: art.share_epoch });
 	});
 
 	it("take a password with its visibility, and a new one for a share that has one", async () => {
@@ -213,6 +221,8 @@ describe("sharing requests", () => {
 		}
 		for (const extra of [{}, { temporary: "true" }, { visibility: "link" }] as Record<string, string>[]) {
 			expect((await upload({ password: PASSWORD, ...extra })).status).toBe(400);
+			expect((await upload({ password: "", ...extra })).status).toBe(400);
+			expect((await upload({ password: new File([PASSWORD], "password.txt"), ...extra })).status).toBe(400);
 		}
 		expect(await count()).toBe(before);
 		const res = await upload({ password: PASSWORD, visibility: "password", temporary: "true" });

@@ -57,6 +57,10 @@ upload.post("/artifacts", async (c) => {
 	if (visibility !== undefined && !["private", "link", "password"].includes(visibility)) {
 		throw new ArtifactError('visibility must be "private", "link" or "password"');
 	}
+	const password = form.get("password");
+	if (password !== null && (typeof password !== "string" || !password)) {
+		throw new ArtifactError("password must be sent as text and can't be blank");
+	}
 	const days = optional(form, "expires_in_days");
 	if (days !== undefined && !/^\d+(\.\d+)?$/.test(days.trim())) throw new ArtifactError("expires_in_days must be a number of days");
 	const files = await fileParts(form);
@@ -68,7 +72,7 @@ upload.post("/artifacts", async (c) => {
 		description: optional(form, "description"),
 		entry: optional(form, "entry"),
 		visibility: visibility as Visibility | undefined,
-		password: optional(form, "password"),
+		password: password ?? undefined,
 		model: optional(form, "model"),
 		message: optional(form, "message") ?? "Created",
 		source: `cli:${c.var.token.name}`,

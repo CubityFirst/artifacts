@@ -110,7 +110,7 @@ The endpoints are plain multipart/form-data, so `curl` works too. Authenticate w
 | `POST /v1/artifacts/:id` | `file`, `delete` (repeatable), `replace_all`, `title`, `description`, `entry`, `model`, `message`, `tag` (replaces the tags; one empty `tag` clears them) |
 | `GET /v1/me` | Checks a token |
 
-`password` needs `visibility` set to `password`.
+`password` needs `visibility` set to `password`, and can't be blank.
 
 One request can be at most 100 MB (Cloudflare's request limit on Free/Pro plans); the per-file and per-artifact limits match MCP's (50 MB / 200 MB).
 
