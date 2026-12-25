@@ -11,7 +11,7 @@
 		"deploy": "cf deploy",
 		"types": "cf workers types",
 		"typecheck": "cf workers types && tsc -p . && tsc -p src/client",
-		"test": "vp test",
+		"test": "node --test test/cli.test.mjs && vp test",
 		"oidc": "node scripts/oidc-client.mjs"
 	},
 	"dependencies": {

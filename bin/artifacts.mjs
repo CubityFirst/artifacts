@@ -129,11 +129,12 @@ public struct CREDENTIAL {
 $M = [System.Runtime.InteropServices.Marshal]
 `;
 
-function powershell(script, input) {
+/** Runs one of the fixed scripts below. The credential's name goes in the environment, never into the script. */
+function powershell(script, target, input = "") {
 	const res = spawnSync(
 		"powershell.exe",
 		["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(PS_CRED + script, "utf16le").toString("base64")],
-		{ input: input ?? "", encoding: "utf8", windowsHide: true },
+		{ input, encoding: "utf8", windowsHide: true, env: { ...process.env, ARTIFACTS_CRED_TARGET: target } },
 	);
 	if (res.error) throw res.error;
 	return res;
@@ -143,12 +144,15 @@ function readToken(origin) {
 	if (process.env.ARTIFACTS_TOKEN) return process.env.ARTIFACTS_TOKEN.trim();
 	const target = credTarget(origin);
 	if (process.platform === "win32") {
-		const res = powershell(`
+		const res = powershell(
+			`
 $p = [IntPtr]::Zero
-if (-not [Art.Cred]::CredReadW('${target}', 1, 0, [ref]$p)) { exit 3 }
+if (-not [Art.Cred]::CredReadW($env:ARTIFACTS_CRED_TARGET, 1, 0, [ref]$p)) { exit 3 }
 $c = $M::PtrToStructure($p, [type][Art.Cred+CREDENTIAL])
 [Console]::Out.Write($M::PtrToStringUni($c.CredentialBlob, $c.CredentialBlobSize / 2))
-[Art.Cred]::CredFree($p)`);
+[Art.Cred]::CredFree($p)`,
+			target,
+		);
 		return res.status === 0 && res.stdout ? res.stdout.trim() : null;
 	}
 	try {
@@ -166,13 +170,14 @@ function saveToken(origin, token) {
 $tok = [Console]::In.ReadToEnd().Trim()
 $bytes = [Text.Encoding]::Unicode.GetBytes($tok)
 $c = New-Object Art.Cred+CREDENTIAL
-$c.Type = 1; $c.TargetName = '${target}'; $c.UserName = 'token'; $c.Persist = 2
+$c.Type = 1; $c.TargetName = $env:ARTIFACTS_CRED_TARGET; $c.UserName = 'token'; $c.Persist = 2
 $c.CredentialBlobSize = $bytes.Length
 $c.CredentialBlob = $M::AllocHGlobal($bytes.Length)
 $M::Copy($bytes, 0, $c.CredentialBlob, $bytes.Length)
 $ok = [Art.Cred]::CredWriteW([ref]$c, 0)
 $M::FreeHGlobal($c.CredentialBlob)
 if (-not $ok) { exit 4 }`,
+			target,
 			token,
 		);
 		if (res.status !== 0) throw new Error(`Could not save to Windows Credential Manager (exit ${res.status})`);
@@ -193,7 +198,7 @@ if (-not $ok) { exit 4 }`,
 function deleteToken(origin) {
 	const target = credTarget(origin);
 	if (process.platform === "win32") {
-		return powershell(`if (-not [Art.Cred]::CredDeleteW('${target}', 1, 0)) { exit 3 }`).status === 0;
+		return powershell("if (-not [Art.Cred]::CredDeleteW($env:ARTIFACTS_CRED_TARGET, 1, 0)) { exit 3 }", target).status === 0;
 	}
 	try {
 		const all = JSON.parse(readFileSync(credFile(), "utf8"));
