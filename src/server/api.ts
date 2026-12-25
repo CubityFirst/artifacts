@@ -194,7 +194,7 @@ api.put("/artifacts/:id/sharing", async (c) => {
 		regenerate_link?: boolean;
 		delete_on_expiry?: boolean;
 	}>();
-	if (body.visibility && !["private", "link", "password"].includes(body.visibility)) {
+	if (body.visibility != null && !["private", "link", "password"].includes(body.visibility)) {
 		throw new ArtifactError("Invalid visibility");
 	}
 	const art = await setSharing(c.env, c.get("user").id, c.req.param("id"), {
