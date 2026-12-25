@@ -56,8 +56,11 @@ export function DetailPage({ id }: { id: string }) {
 		}
 	}, [id, versionParam]);
 
+	// Set when a restore has already loaded what the URL is about to ask for, so the effect skips that one load.
+	const loaded = useRef(false);
 	useEffect(() => {
-		void reload();
+		if (loaded.current) loaded.current = false;
+		else void reload();
 	}, [reload]);
 
 	// A tag renamed or deleted in the sidebar, or saved below, shows up here without a page load.
@@ -75,7 +78,14 @@ export function DetailPage({ id }: { id: string }) {
 			const latest = await api.get(id);
 			// Read the live URL, not this render's: the user may have moved on while the restore was in flight.
 			if (location.pathname !== `/a/${id}`) return;
-			if (n === fetchSeq.current) setArt(latest);
+			if (n === fetchSeq.current) {
+				setArt(latest);
+				// Dropping ?v= below would load the same data again. Skip that, but clear an error as it would have.
+				if (viewedVersion(new URLSearchParams(location.search))) {
+					loaded.current = true;
+					setError(null);
+				}
+			}
 			if (location.search) navigate(`/a/${id}`, { replace: true });
 		} catch (err) {
 			toast(err instanceof Error ? err.message : "Couldn't restore this version", "error");

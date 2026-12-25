@@ -297,6 +297,8 @@ function defaultTitle(args) {
 
 async function upload(opts) {
 	if (!opts.paths.length) throw new UsageError("Give at least one file or folder to upload");
+	// Usually an unset variable. Going on would drop the password and, with --link or --temp, publish openly.
+	if (opts.password === "") throw new UsageError("--password is empty");
 	if (opts.link && opts.password) throw new UsageError("Use --link or --password, not both");
 	if (opts.to && (opts.link || opts.password || opts.temp || opts.expires !== undefined)) {
 		throw new UsageError("--link/--password/--temp/--expires only apply when creating; change sharing on the dashboard or over MCP");

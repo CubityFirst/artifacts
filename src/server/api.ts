@@ -262,12 +262,21 @@ api.post("/artifacts/bulk-delete", async (c) => {
 	return c.json({ deleted: await trashArtifacts(c.env, c.get("user").id, ids.map(String)) });
 });
 
+/** Ids that are missing or in trash are skipped, so one stale card can't leave the rest of a selection shared. */
 api.post("/artifacts/bulk-sharing", async (c) => {
 	const { ids, visibility } = await c.req.json<{ ids: string[]; visibility: Visibility }>();
 	if (!Array.isArray(ids) || ids.length > 200) throw new ArtifactError("Provide up to 200 ids");
 	if (visibility !== "private" && visibility !== "link") throw new ArtifactError("Bulk sharing supports private or link");
-	for (const id of ids) await setSharing(c.env, c.get("user").id, String(id), { visibility });
-	return c.json({ updated: ids.length });
+	let updated = 0;
+	for (const id of ids) {
+		try {
+			await setSharing(c.env, c.get("user").id, String(id), { visibility });
+			updated++;
+		} catch (err) {
+			if (!(err instanceof ArtifactError && err.status === 404)) throw err;
+		}
+	}
+	return c.json({ updated });
 });
 
 /** Adds and/or removes tags on a selection. Ids that are missing, someone else's or in trash are skipped. */
