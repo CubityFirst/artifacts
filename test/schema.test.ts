@@ -121,6 +121,7 @@ describe("the first request of an isolate", () => {
 	for (const [name, request] of [
 		["/healthz", () => app("/healthz")],
 		["HEAD /healthz", () => app("/healthz", { method: "HEAD" })],
+		["a dashboard page", () => app("/")],
 		["the API", () => app("/api/me")],
 		["an unknown API path", () => app("/api/nope")],
 		["sign-in", () => app("/auth/callback")],
@@ -156,40 +157,14 @@ describe("the first request of an isolate", () => {
 		await waitOnExecutionContext(ctx);
 	});
 
-	for (const path of ["/", "/a/some-id", "/assets/index.js"]) {
-		it(`serves ${path} during the check, and the API call after it shares that check`, async () => {
-			const { fetch } = await newIsolate();
-			const { bindings, trips, open } = gated();
-			const ctx = createExecutionContext();
-			const page = await fetch(app(path), bindings, ctx);
-			expect(await page.text()).toBe("static file");
-			expect(page.headers.get("x-frame-options")).toBe("DENY");
-
-			let done = false;
-			const health = fetch(app("/healthz"), bindings, ctx).finally(() => (done = true));
-			await settle();
-			expect(done).toBe(false);
-			open();
-			expect((await health).status).toBe(200);
-			await waitOnExecutionContext(ctx);
-			expect(trips).toEqual(["batch"]);
-		});
-	}
-
 	it("tries a failed check again on the next request", async () => {
 		const { fetch } = await newIsolate();
-		const log = vi.spyOn(console, "error").mockImplementation(() => {});
 		const { bindings, trips } = watched((trip) => {
-			if (trip <= 2) throw new Error("D1 is down");
+			if (trip === 1) throw new Error("D1 is down");
 		});
 		const ctx = createExecutionContext();
-		expect((await fetch(app("/"), bindings, ctx)).status).toBe(200);
-		await waitOnExecutionContext(ctx);
-		expect(log).toHaveBeenCalledWith("Schema check failed:", expect.objectContaining({ message: "D1 is down" }));
-		log.mockRestore();
-
 		await expect(fetch(app("/healthz"), bindings, ctx)).rejects.toThrow("D1 is down");
 		expect((await fetch(app("/healthz"), bindings, ctx)).status).toBe(200);
-		expect(trips).toHaveLength(3);
+		expect(trips).toHaveLength(2);
 	});
 });

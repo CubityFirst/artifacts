@@ -34,7 +34,7 @@ Each account has a storage limit (`STORAGE_LIMIT_GB` in `cloudflare.config.ts`, 
 
 **Comparing versions** (`/a/:id/compare` in the dashboard) shows two versions with a swipe divider or side by side, plus a list of added, removed and changed files (by sha256) and a line diff of changed text files. The diff runs in the browser (`src/client/diff.ts`, Myers) and is capped: the API won't send a file over 1 MB for diffing, and very different or very long files fall back to a coarser view. The two previews are cross-origin frames, so the dashboard can't read or set their scroll position. Instead, their signed links carry a compare flag, and the content origin appends a small script to web pages and viewers opened that way; the script reports scrolling to the dashboard over `postMessage` and follows the other side's. PDFs, raw media, pages whose own CSP blocks inline scripts, and scrolling inside an element aren't synced; the dashboard says when a side can't be.
 
-The D1 schema is applied automatically by the Worker (`src/server/db.ts`). The first request in each isolate checks it, in one round trip when it is up to date, and every request that can reach the database waits for that check. Requests that only the static-files route handles start it but don't wait.
+The D1 schema is applied automatically by the Worker on first request (`src/server/db.ts`). The first request in each isolate checks it, in one round trip when it is up to date.
 
 ## Gallery thumbnails
 
