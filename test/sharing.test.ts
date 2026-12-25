@@ -6,6 +6,7 @@ import { sessionCookieName } from "../src/server/auth.ts";
 import { randomId, sha256Hex, verifyPassword } from "../src/server/crypto.ts";
 import { ensureSchema } from "../src/server/db.ts";
 import worker from "../src/server/index.ts";
+import { createToken } from "../src/server/tokens.ts";
 
 const USER = "sharing-user";
 const PASSWORD = "correct horse";
@@ -131,9 +132,6 @@ describe("a single sharing change", () => {
 		expect(await epochAfter({ visibility: "password" })).toBe(2);
 		expect(await epochAfter({ password: "another one" })).toBe(3);
 		expect(await epochAfter({ visibility: "link" })).toBe(4);
-		// A password for a share that doesn't use one changes nothing.
-		expect(await epochAfter({ password: PASSWORD })).toBe(4);
-		expect((await row(art.id)).password_hash).toBeNull();
 	});
 
 	it("needs a password for password visibility, and an expiry for auto-delete", async () => {
@@ -146,27 +144,92 @@ describe("a single sharing change", () => {
 	});
 });
 
-describe("PUT /artifacts/:id/sharing", () => {
+describe("sharing requests", () => {
 	const cookie = randomId(32);
+	let authorization: string;
 	beforeAll(async () => {
+		authorization = `Bearer ${(await createToken(env, USER, "test", null)).token}`;
 		await env.DB.prepare(`INSERT INTO sessions (id_hash, user_id, claims, created_at, expires_at) VALUES (?, ?, '{}', ?, ?)`)
 			.bind(await sha256Hex(cookie), USER, Date.now(), Date.now() + HOUR)
 			.run();
 	});
 
-	async function share(id: string, body: unknown) {
+	async function send(path: string, init: RequestInit) {
 		const ctx = createExecutionContext();
-		const request = new Request(`${env.APP_ORIGIN}/api/artifacts/${id}/sharing`, {
+		const res = await worker.fetch(new Request(env.APP_ORIGIN + path, init) as never, env, ctx);
+		await waitOnExecutionContext(ctx);
+		return res;
+	}
+	const share = (id: string, body: unknown) =>
+		send(`/api/artifacts/${id}/sharing`, {
 			method: "PUT",
 			headers: { cookie: `${sessionCookieName(env)}=${cookie}`, origin: env.APP_ORIGIN, "content-type": "application/json" },
 			body: JSON.stringify(body),
 		});
-		const res = await worker.fetch(request as never, env, ctx);
-		await waitOnExecutionContext(ctx);
-		return res;
+	/** Whether an MCP tool call succeeded. */
+	async function tool(name: string, args: unknown) {
+		const res = await send("/mcp", {
+			method: "POST",
+			headers: { authorization, accept: "application/json, text/event-stream", "content-type": "application/json" },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+		});
+		return !((await res.json()) as { result: { isError?: boolean } }).result.isError;
 	}
+	function upload(fields: Record<string, string | File>) {
+		const body = new FormData();
+		body.append("file", new File(["a"], "a.txt"));
+		for (const [name, value] of Object.entries(fields)) body.append(name, value);
+		return send("/v1/artifacts", { method: "POST", headers: { authorization }, body });
+	}
+	const count = async () => (await env.DB.prepare(`SELECT COUNT(*) AS n FROM artifacts`).first<{ n: number }>())!.n;
 
-	it("refuses a visibility that isn't one of the three, and changes nothing", async () => {
+	it("refuse a password the share wouldn't use, and change nothing", async () => {
+		for (const from of ["private", "link"] as const) {
+			const art = await publish({ visibility: from });
+			const before = await row(art.id);
+			for (const visibility of [undefined, "private", "link"]) {
+				expect((await share(art.id, { visibility, password: PASSWORD })).status).toBe(400);
+				expect(await tool("set_artifact_sharing", { id: art.id, visibility, password: PASSWORD })).toBe(false);
+			}
+			expect(await row(art.id)).toEqual(before);
+		}
+	});
+
+	it("keep a password share as it is when switched away with a password", async () => {
+		const art = await publish({ visibility: "password", password: PASSWORD });
+		for (const visibility of ["private", "link"]) {
+			expect((await share(art.id, { visibility, password: "another one" })).status).toBe(400);
+		}
+		expect(await row(art.id)).toMatchObject({ visibility: "password", password_hash: art.password_hash, share_epoch: art.share_epoch });
+	});
+
+	it("take a password with its visibility, and a new one for a share that has one", async () => {
+		const art = await publish();
+		expect(await tool("set_artifact_sharing", { id: art.id, visibility: "password", password: PASSWORD })).toBe(true);
+		expect(await verifyPassword(PASSWORD, (await row(art.id)).password_hash!)).toBe(true);
+		expect(await tool("set_artifact_sharing", { id: art.id, password: "another one" })).toBe(true);
+		expect(await verifyPassword("another one", (await row(art.id)).password_hash!)).toBe(true);
+		expect((await share(art.id, { password: PASSWORD })).status).toBe(200);
+		expect(await verifyPassword(PASSWORD, (await row(art.id)).password_hash!)).toBe(true);
+	});
+
+	it("publish nothing when the password wouldn't be used", async () => {
+		const before = await count();
+		const files = [{ path: "a.txt", content: "a" }];
+		for (const extra of [{}, { temporary: true }, { visibility: "link" }]) {
+			expect(await tool("publish_artifact", { title: "a", files, password: PASSWORD, ...extra })).toBe(false);
+		}
+		for (const extra of [{}, { temporary: "true" }, { visibility: "link" }] as Record<string, string>[]) {
+			expect((await upload({ password: PASSWORD, ...extra })).status).toBe(400);
+			expect((await upload({ password: "", ...extra })).status).toBe(400);
+			expect((await upload({ password: new File([PASSWORD], "password.txt"), ...extra })).status).toBe(400);
+		}
+		expect(await count()).toBe(before);
+		const res = await upload({ password: PASSWORD, visibility: "password", temporary: "true" });
+		expect(await res.json()).toMatchObject({ visibility: "password", has_password: true });
+	});
+
+	it("refuse a visibility that isn't one of the three, and change nothing", async () => {
 		for (const from of ["private", "link"] as const) {
 			const art = await publish({ visibility: from });
 			const before = await row(art.id);
@@ -178,7 +241,7 @@ describe("PUT /artifacts/:id/sharing", () => {
 		}
 	});
 
-	it("keeps the visibility when none is given", async () => {
+	it("keep the visibility when none is given", async () => {
 		const expires_at = Date.now() + HOUR;
 		for (const visibility of [undefined, null]) {
 			const art = await publish({ visibility: "private" });
@@ -187,7 +250,7 @@ describe("PUT /artifacts/:id/sharing", () => {
 		}
 	});
 
-	it("sets each of the three", async () => {
+	it("set each of the three", async () => {
 		const art = await publish({ visibility: "private" });
 		for (const body of [{ visibility: "link" }, { visibility: "password", password: PASSWORD }, { visibility: "private" }]) {
 			expect((await share(art.id, body)).status).toBe(200);

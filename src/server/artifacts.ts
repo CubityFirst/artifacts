@@ -631,6 +631,13 @@ function checkPassword(password: string | undefined): string {
 	return password;
 }
 
+/** A password only goes with password visibility. */
+function checkPasswordUsed(password: string | undefined, visibility: Visibility) {
+	if (password && visibility !== "password") {
+		throw new ArtifactError('A password only works with visibility "password". Set that, or leave the password out');
+	}
+}
+
 function checkTotals(files: StoredFile[]) {
 	if (files.length === 0) throw new ArtifactError("An artifact needs at least one file");
 	if (files.length > LIMITS.maxFiles) throw new ArtifactError(`Too many files (max ${LIMITS.maxFiles})`, 413);
@@ -751,6 +758,7 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 	// Validate the cheap options before storing any bytes.
 	const expiresAt = expiryFromDays(input.expires_in_days, input.temporary, Date.now());
 	const visibility = input.visibility ?? (input.temporary ? "link" : "private");
+	checkPasswordUsed(input.password, visibility);
 	const id = randomId(12);
 	const password = visibility === "password" ? checkPassword(input.password) : null;
 	const tags = input.tags === undefined ? [] : cleanTags(input.tags);
@@ -1131,6 +1139,7 @@ export interface SharingInput {
 export async function setSharing(env: Env, userId: string, id: string, input: SharingInput): Promise<ArtifactRow> {
 	const art = await getOwnedArtifact(env, userId, id);
 	const visibility = input.visibility ?? art.visibility;
+	checkPasswordUsed(input.password, visibility);
 	let newHash: string | null = null;
 	if (visibility === "password") {
 		if (input.password) newHash = await hashPassword(checkPassword(input.password));
