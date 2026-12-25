@@ -1,15 +1,18 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from "react";
 import { api, notifyTagsChanged, onTagsChanged, splitTags, type Tag, TAG_MAX_LENGTH, TAGS_PER_ARTIFACT, tagKey } from "./api.ts";
 import { ConfirmDialog, Icon, useToast } from "./components.tsx";
 import { Link, navigate, useLocation } from "./router.tsx";
 
+/** The account's tags with live counts, shared by the sidebar, the gallery and the tag fields. null until the first load. */
+export const TagsContext = createContext<Tag[] | null>(null);
+export const useTags = () => useContext(TagsContext);
+
 /**
- * The account's tags with live counts. Refetched on every page change and whenever something calls
- * notifyTagsChanged; null until the first load. A failed refresh keeps the last list rather than blanking it.
+ * Loads the tags for TagsContext; the Shell calls it once. Refetched on every page change and whenever something
+ * calls notifyTagsChanged. A failed refresh keeps the last list rather than blanking it.
  */
-export function useTags(): Tag[] | null {
+export function useLoadTags(pathname: string): Tag[] | null {
 	const [tags, setTags] = useState<Tag[] | null>(null);
-	const { pathname } = useLocation();
 	const seq = useRef(0);
 	const load = useCallback(async () => {
 		const n = ++seq.current;
