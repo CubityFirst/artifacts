@@ -53,6 +53,14 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
 			{ status: 401, headers: { ...CORS, "www-authenticate": `Bearer realm="artifacts"` } },
 		);
 	}
+	// GET asks for a stream of server-sent messages. A stateless server never has any to send, so the stream would only
+	// carry keep-alives for as long as the client's session lasts. The spec's answer for "no stream here" is a 405.
+	if (request.method === "GET") {
+		return Response.json(
+			{ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed. This server offers no event stream; use POST." }, id: null },
+			{ status: 405, headers: { ...CORS, allow: "POST, OPTIONS" } },
+		);
+	}
 	const server = buildServer(env, ctx, auth.user, auth.token);
 	// Stateless: a fresh server + transport per request, JSON responses (no SSE needed for tools).
 	const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
