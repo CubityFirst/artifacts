@@ -54,13 +54,21 @@ export function GalleryPage() {
 		setBusy(true);
 		try {
 			toast(await run());
-			void load(0);
 		} catch (err) {
 			toast(err instanceof Error ? err.message : "Couldn't update the selection", "error");
 		} finally {
 			setBusy(false);
+			// After a failure too: part of the selection may already have changed.
+			void load(0);
 		}
 	};
+	const share = (visibility: "private" | "link") =>
+		bulk(async () => {
+			const { updated } = await api.bulkShare([...selected], visibility);
+			const skipped = selected.size - updated;
+			const done = visibility === "private" ? `Made ${updated} private` : `Shared ${updated} by link`;
+			return skipped ? `${done}; ${skipped} no longer in your library` : done;
+		});
 	const reqId = useRef(0);
 	const searchRef = useRef<HTMLInputElement>(null);
 
@@ -306,12 +314,7 @@ export function GalleryPage() {
 						type="button"
 						className="btn"
 						disabled={busy}
-						onClick={() =>
-							bulk(async () => {
-								await api.bulkShare([...selected], "private");
-								return `Made ${selected.size} private`;
-							})
-						}
+						onClick={() => share("private")}
 					>
 						<Icon name="lock" size={16} /> Make private
 					</button>
@@ -417,10 +420,7 @@ export function GalleryPage() {
 				onClose={() => setConfirmShare(false)}
 				onConfirm={async () => {
 					setConfirmShare(false);
-					await bulk(async () => {
-						await api.bulkShare([...selected], "link");
-						return `Shared ${selected.size} by link`;
-					});
+					await share("link");
 				}}
 			/>
 			<ConfirmDialog

@@ -338,10 +338,12 @@ export function ConfirmDialog({
 	const cancelRef = useRef<HTMLButtonElement>(null);
 	const confirmRef = useRef<HTMLButtonElement>(null);
 	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState<string | null>(null);
 	useEffect(() => {
 		const d = ref.current;
 		if (!d) return;
 		if (open && !d.open) {
+			setError(null);
 			d.showModal();
 			// React autoFocus only runs on mount, while the dialog is still closed. Enter on a destructive dialog should be the safe choice.
 			(destructive ? cancelRef : confirmRef).current?.focus();
@@ -357,6 +359,12 @@ export function ConfirmDialog({
 			) : null}
 			<h2>{title}</h2>
 			<div className="dialog-body">{body}</div>
+			{/* Shown here rather than as a toast, which would sit behind the backdrop. */}
+			{error ? (
+				<p className="note note-danger dialog-error" role="alert">
+					{error}
+				</p>
+			) : null}
 			<div className="dialog-actions">
 				<button ref={cancelRef} type="button" className="btn" onClick={onClose} disabled={busy}>
 					Cancel
@@ -368,8 +376,11 @@ export function ConfirmDialog({
 					disabled={busy || confirmDisabled}
 					onClick={async () => {
 						setBusy(true);
+						setError(null);
 						try {
 							await onConfirm();
+						} catch (err) {
+							setError(err instanceof Error ? err.message : "Something went wrong");
 						} finally {
 							setBusy(false);
 						}
