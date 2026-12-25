@@ -120,6 +120,6 @@ One request can be at most 100 MB (Cloudflare's request limit on Free/Pro plans)
 
 ## Tests and CI
 
-`npm test` runs the Worker tests inside a local workerd with test secrets and a stub for the identity provider's Worker (`vite.config.ts`), so it needs no Cloudflare account or network. `npm run typecheck` generates `.cloudflare/types` offline with `cf workers types` first.
+`npm test` runs the Worker tests inside a local workerd with test secrets and a stub for the identity provider's Worker (`vite.config.ts`), so it needs no Cloudflare account or network. The CLI's tests (`test/cli.test.mjs`) run first, in plain Node. `npm run typecheck` generates `.cloudflare/types` offline with `cf workers types` first.
 
 GitHub Actions ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs `npm ci`, `npm run typecheck` and `npm test` on every pull request and on pushes to `main`. It needs no secrets.
