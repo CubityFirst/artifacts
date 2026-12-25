@@ -543,13 +543,14 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 	const save = async () => {
 		setBusy(true);
 		try {
-			await api.share(art.id, {
-				visibility,
+			// Only what was edited here, so saving one setting doesn't put back others changed elsewhere since.
+			const saved = await api.share(art.id, {
+				visibility: visibility !== art.visibility ? visibility : undefined,
 				password: password || undefined,
 				expires_at: sendExpiry ? expiresMs : undefined,
-				delete_on_expiry: canAutoDelete ? deleteOnExpiry : undefined,
+				delete_on_expiry: canAutoDelete && deleteOnExpiry !== art.delete_on_expiry ? deleteOnExpiry : undefined,
 			});
-			toast(visibility === "private" ? "Artifact is private" : "Sharing updated");
+			toast(saved.visibility === "private" ? "Artifact is private" : "Sharing updated");
 			onSaved();
 		} catch (err) {
 			toast(err instanceof Error ? err.message : "Couldn't update sharing", "error");
