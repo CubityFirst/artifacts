@@ -5,10 +5,12 @@ import {
 	type ArtifactRow,
 	compareFileLists,
 	comparePreviewUrl,
+	compareVersions,
 	createArtifact,
 	type FileRow,
 	MAX_DIFF_BYTES,
 	previewUrl,
+	pruneVersions,
 	updateArtifact,
 } from "../src/server/artifacts.ts";
 import { compareScript, handleContent } from "../src/server/content.ts";
@@ -40,9 +42,36 @@ async function api(path: string, headers: Record<string, string>) {
 	return res;
 }
 
+/** The status and error text of a request that should fail, as "404 Version 7 not found". */
+async function failure(path: string, headers: Record<string, string>) {
+	const res = await api(path, headers);
+	return `${res.status} ${(await res.json<{ error: string }>()).error}`;
+}
+
 async function content(url: string, headers: Record<string, string> = { "sec-fetch-dest": "iframe" }) {
 	const res = await handleContent(new Request(url, { headers }), env);
 	return { status: res.status, headers: res.headers, text: await res.text() };
+}
+
+/** A database that runs `then` after each call that reaches it: a batch, or a statement run on its own. */
+function afterEachCall(db: D1Database, then: () => Promise<void>): D1Database {
+	const real = Symbol("real");
+	const wrap = <T extends object>(target: T): T =>
+		new Proxy(target, {
+			get(t, key) {
+				if (key === real) return t;
+				const value = Reflect.get(t, key);
+				if (typeof value !== "function") return value;
+				if (key === "prepare" || key === "bind") return (...args: unknown[]) => wrap(value.apply(t, args));
+				return async (...args: unknown[]) => {
+					const raw = key === "batch" ? [(args[0] as object[]).map((s) => Reflect.get(s, real))] : args;
+					const out = await value.apply(t, raw);
+					await then();
+					return out;
+				};
+			},
+		});
+	return wrap(db);
 }
 
 /**
@@ -151,15 +180,46 @@ describe("GET /api/artifacts/:id/compare", () => {
 		expect(body.files.find((f) => f.path === "old.txt")!.status).toBe("added");
 	});
 
-	it("404s for versions that don't exist, and for other people's artifacts", async () => {
+	it("404s for versions that don't exist, naming the one that's missing, and for other people's artifacts", async () => {
 		const user = await newUser();
 		const other = await newUser();
 		const art = await twoVersions(user.id);
-		for (const q of ["from=1&to=7", "from=0&to=2", "from=x&to=2", "from=1.5&to=2", "to=2"]) {
-			expect((await api(`/artifacts/${art.id}/compare?${q}`, user.headers)).status, q).toBe(404);
+		for (const [q, named] of [
+			["from=1&to=7", "7"],
+			["from=0&to=2", "0"],
+			["from=8&to=7", "8"],
+			["from=7&to=7", "7"],
+			["from=x&to=2", "NaN"],
+			["from=1&to=x", "NaN"],
+			["from=1.5&to=2", "1.5"],
+			["from=1.5&to=x", "1.5"],
+			["to=2", "NaN"],
+			// A number that can't be a version is named before one that just doesn't exist.
+			["from=7&to=1.5", "1.5"],
+			["from=1.5&to=7", "1.5"],
+		]) {
+			expect(await failure(`/artifacts/${art.id}/compare?${q}`, user.headers), q).toBe(`404 Version ${named} not found`);
 		}
-		expect((await api(`/artifacts/${art.id}/compare?from=1&to=2`, other.headers)).status).toBe(404);
+		// Whose artifact it is comes first, so nobody learns which versions someone else's has.
+		for (const q of ["from=1&to=2", "from=1&to=7", "from=x&to=2"]) {
+			expect(await failure(`/artifacts/${art.id}/compare?${q}`, other.headers), q).toBe(`404 Artifact ${art.id} not found`);
+		}
 		expect((await api(`/artifacts/${art.id}/compare?from=1&to=2`, {})).status).toBe(401);
+	});
+
+	it("isn't confused by a version being deleted while it reads", async () => {
+		const user = await newUser();
+		const art = await twoVersions(user.id);
+		let pruned = false;
+		// Deletes version 1 as soon as the first database call has been answered.
+		const DB = afterEachCall(env.DB, async () => {
+			if (pruned) return;
+			pruned = true;
+			await pruneVersions(env, user.id, art.id, { keep: 1 });
+		});
+		const { files } = await compareVersions({ ...env, DB }, art, 2, 1);
+		expect(pruned).toBe(true);
+		expect(files.find((f) => f.path === "style.css")!.status).toBe("unchanged");
 	});
 });
 
@@ -179,13 +239,22 @@ describe("GET /api/artifacts/:id/text", () => {
 		const user = await newUser();
 		const other = await newUser();
 		const art = await twoVersions(user.id);
-		expect((await text(user, art.id, 1, "logo.png")).status).toBe(400);
-		expect((await text(user, art.id, 2, "old.txt")).status).toBe(404);
-		expect((await text(user, art.id, 9, "index.html")).status).toBe(404);
-		expect((await text(other, art.id, 1, "index.html")).status).toBe(404);
+		const refusal = (who: typeof user, version: number | string, path: string) =>
+			failure(`/artifacts/${art.id}/text?${new URLSearchParams({ version: String(version), path })}`, who.headers);
+		expect(await refusal(user, 1, "logo.png")).toBe(`400 "logo.png" isn't a text file`);
+		expect(await refusal(user, 2, "old.txt")).toBe(`404 No file "old.txt" in version 2`);
+		expect(await refusal(user, 2, "")).toBe(`404 No file "" in version 2`);
+		// With no such version, that is what's reported, whether or not another version has the file.
+		expect(await refusal(user, 9, "index.html")).toBe("404 Version 9 not found");
+		expect(await refusal(user, 9, "nope.txt")).toBe("404 Version 9 not found");
+		expect(await refusal(user, "x", "index.html")).toBe("404 Version NaN not found");
+		expect(await refusal(user, 1.5, "index.html")).toBe("404 Version 1.5 not found");
+		expect(await failure(`/artifacts/${art.id}/text?path=index.html`, user.headers)).toBe("404 Version NaN not found");
+		expect(await refusal(other, 1, "index.html")).toBe(`404 Artifact ${art.id} not found`);
+		expect(await refusal(other, 9, "index.html")).toBe(`404 Artifact ${art.id} not found`);
 
 		const big = await updateArtifact(env, user.id, art.id, { files: [{ path: "big.txt", content: "x".repeat(MAX_DIFF_BYTES + 1) }] });
-		expect((await text(user, art.id, big.current_version, "big.txt")).status).toBe(413);
+		expect(await refusal(user, big.current_version, "big.txt")).toBe(`413 "big.txt" is too big to compare line by line`);
 	});
 });
 
