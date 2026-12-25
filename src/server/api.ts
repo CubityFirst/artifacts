@@ -78,20 +78,23 @@ api.get("/storage", async (c) => c.json(await storageUsage(c.env, c.get("user").
 
 api.get("/artifacts", async (c) => {
 	const q = c.req.query();
-	const res = await listArtifacts(c.env, c.get("user").id, {
-		q: q.q,
-		kind: q.kind || undefined,
-		visibility: q.visibility || undefined,
-		tag: q.tag || undefined,
-		sort: (["updated", "created", "title", "size"] as const).find((s) => s === q.sort),
-		limit: q.limit ? Number(q.limit) : undefined,
-		offset: q.offset ? Number(q.offset) : undefined,
-	});
-	const stats = await c.env.DB.prepare(
-		`SELECT kind, COUNT(*) AS n, SUM(size_bytes) AS bytes FROM artifacts WHERE user_id = ? AND deleted_at IS NULL GROUP BY kind`,
-	)
-		.bind(c.get("user").id)
-		.all<{ kind: string; n: number; bytes: number }>();
+	const [res, stats] = await Promise.all([
+		listArtifacts(c.env, c.get("user").id, {
+			q: q.q,
+			kind: q.kind || undefined,
+			visibility: q.visibility || undefined,
+			tag: q.tag || undefined,
+			sort: (["updated", "created", "title", "size"] as const).find((s) => s === q.sort),
+			limit: q.limit ? Number(q.limit) : undefined,
+			offset: q.offset ? Number(q.offset) : undefined,
+		}),
+		// The whole library, whatever the filter, so it needn't wait for the list.
+		c.env.DB.prepare(
+			`SELECT kind, COUNT(*) AS n, SUM(size_bytes) AS bytes FROM artifacts WHERE user_id = ? AND deleted_at IS NULL GROUP BY kind`,
+		)
+			.bind(c.get("user").id)
+			.all<{ kind: string; n: number; bytes: number }>(),
+	]);
 	const items = await Promise.all(
 		res.items.map(async (a) => ({
 			...serializeArtifact(c.env, a),
@@ -132,9 +135,16 @@ api.get("/artifacts/:id/thumbnail", async (c) => {
 api.get("/artifacts/:id", async (c) => {
 	const art = await getOwnedArtifact(c.env, c.get("user").id, c.req.param("id"));
 	const requested = Number(c.req.query("version") || 0);
-	const versions = await listVersions(c.env, art.id);
+	// Guess the version so its files load alongside the version list. Only numbers this artifact has already
+	// reached: one published while we read could be in the list but missing from files read a moment earlier.
+	const guess = Number.isInteger(requested) && requested > 0 && requested < art.current_version ? requested : art.current_version;
+	const [versions, guessedFiles, failures] = await Promise.all([
+		listVersions(c.env, art.id),
+		listFiles(c.env, art.id, guess),
+		art.visibility === "password" ? recentFailures(c.env, art.id) : 0,
+	]);
 	const version = versions.some((v) => v.version === requested) ? requested : art.current_version;
-	const files = await listFiles(c.env, art.id, version);
+	const files = version === guess ? guessedFiles : await listFiles(c.env, art.id, version);
 	const viewingVersion = versions.find((v) => v.version === version)!;
 	return c.json({
 		...serializeArtifact(c.env, art),
@@ -146,7 +156,7 @@ api.get("/artifacts/:id", async (c) => {
 		zip_url: `${await previewUrl(c.env, art, version)}?zip=1`,
 		files: files.map((f) => ({ path: f.path, content_type: f.content_type, size: f.size })),
 		versions,
-		failed_password_attempts_24h: art.visibility === "password" ? await recentFailures(c.env, art.id) : 0,
+		failed_password_attempts_24h: failures,
 	});
 });
 
@@ -259,12 +269,21 @@ api.post("/artifacts/bulk-delete", async (c) => {
 	return c.json({ deleted });
 });
 
+/** Ids that are missing or in trash are skipped, so one stale card can't leave the rest of a selection shared. */
 api.post("/artifacts/bulk-sharing", async (c) => {
 	const { ids, visibility } = await c.req.json<{ ids: string[]; visibility: Visibility }>();
 	if (!Array.isArray(ids) || ids.length > 200) throw new ArtifactError("Provide up to 200 ids");
 	if (visibility !== "private" && visibility !== "link") throw new ArtifactError("Bulk sharing supports private or link");
-	for (const id of ids) await setSharing(c.env, c.get("user").id, String(id), { visibility });
-	return c.json({ updated: ids.length });
+	let updated = 0;
+	for (const id of ids) {
+		try {
+			await setSharing(c.env, c.get("user").id, String(id), { visibility });
+			updated++;
+		} catch (err) {
+			if (!(err instanceof ArtifactError && err.status === 404)) throw err;
+		}
+	}
+	return c.json({ updated });
 });
 
 /** Adds and/or removes tags on a selection. Ids that are missing, someone else's or in trash are skipped. */

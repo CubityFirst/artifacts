@@ -2551,6 +2551,10 @@ a.card-tag:hover {
 	overflow-wrap: anywhere;
 	color: var(--muted);
 }
+.dialog-error {
+	margin-bottom: 20px;
+	overflow-wrap: anywhere;
+}
 .dialog-actions {
 	display: flex;
 	justify-content: flex-end;

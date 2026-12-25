@@ -656,6 +656,7 @@ function cleanTitle(title: string | undefined, fallback: string) {
 	return t || fallback;
 }
 
+/** Commits a version and returns the artifact's row as that same transaction left it. */
 async function writeVersion(
 	env: Env,
 	artifactId: string,
@@ -667,7 +668,7 @@ async function writeVersion(
 	quota: { userId: string; newBytes: number },
 	/** The artifact's write lock, for any version but the first of a new artifact (whose id nobody else knows yet). */
 	lock?: WriteLock,
-) {
+): Promise<ArtifactRow> {
 	const limit = storageLimit(env);
 	const metered = quota.newBytes > 0 && limit !== Number.POSITIVE_INFINITY;
 	const [fence, unfence] = lock?.fence() ?? [];
@@ -697,11 +698,17 @@ async function writeVersion(
 			).bind(artifactId, version, f.path, f.content_type, f.size, f.sha256),
 		),
 		...(around.after ?? []),
+	];
+	// Read back in the same trip, once every write that changes the row or its tags is done.
+	const rowAt = statements.length;
+	statements.push(
+		env.DB.prepare(`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE id = ?`).bind(artifactId),
 		...(metered ? [env.DB.prepare(`DELETE FROM storage_guard`)] : []),
 		...(unfence ? [unfence] : []),
-	];
+	);
 	try {
-		await env.DB.batch(statements);
+		const results = await env.DB.batch<ArtifactRow>(statements);
+		return results[rowAt]!.results[0]!;
 	} catch (err) {
 		if (lockLost(err)) throw new ArtifactError(LOCK_LOST_MESSAGE, 409);
 		const tagErr = tagLimitError(err);
@@ -785,7 +792,7 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 			input.temporary ? 1 : 0,
 		);
 		// The artifact row goes first in the same transaction so the versions' foreign keys resolve.
-		await writeVersion(
+		return await writeVersion(
 			env,
 			id,
 			1,
@@ -799,7 +806,6 @@ export async function createArtifact(env: Env, userId: string, input: CreateInpu
 		await deletePrefix(env, `a/${id}/`).catch((cleanupErr) => console.error(`Cleaning up failed artifact ${id}:`, cleanupErr));
 		throw err;
 	}
-	return (await env.DB.prepare(`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE id = ?`).bind(id).first<ArtifactRow>())!;
 }
 
 export interface UpdateInput {
@@ -851,13 +857,12 @@ export async function updateArtifact(env: Env, userId: string, id: string, input
 		const created: string[] = [];
 		try {
 			const uploads = input.files ?? [];
-			const stored = uploads.length
-				? await storeFiles(env, id, uploads, await knownBlobs(env, id), await storageBudget(env, userId), created)
-				: { files: [], newBytes: 0 };
-			const merged = new Map<string, StoredFile>();
-			if (!input.replace_all) {
-				for (const f of await listFiles(env, id, current.current_version)) merged.set(f.path, f);
-			}
+			const [forUploads, existing] = await Promise.all([
+				uploads.length ? Promise.all([knownBlobs(env, id), storageBudget(env, userId)]) : null,
+				input.replace_all ? [] : listFiles(env, id, current.current_version),
+			]);
+			const stored = forUploads ? await storeFiles(env, id, uploads, ...forUploads, created) : { files: [], newBytes: 0 };
+			const merged = new Map<string, StoredFile>(existing.map((f) => [f.path, f]));
 			for (const p of input.delete_paths ?? []) {
 				const path = normalizePath(p);
 				if (!merged.delete(path) && !input.replace_all) throw new ArtifactError(`Cannot delete "${path}": no such file`);
@@ -893,7 +898,7 @@ async function commitVersion(
 	const model = (input.model ?? "").slice(0, 100) || art.model;
 	const title = input.title !== undefined ? cleanTitle(input.title, art.title) : art.title;
 	const description = input.description !== undefined ? input.description.slice(0, LIMITS.maxDescription) : art.description;
-	await writeVersion(
+	return writeVersion(
 		env,
 		art.id,
 		version,
@@ -912,7 +917,6 @@ async function commitVersion(
 		{ userId: art.user_id, newBytes },
 		lock,
 	);
-	return (await env.DB.prepare(`SELECT *, ${TAGS_COLUMN} FROM artifacts WHERE id = ?`).bind(art.id).first<ArtifactRow>())!;
 }
 
 export interface TextEdit {
@@ -957,12 +961,13 @@ export async function editArtifactFile(
 		});
 		const created: string[] = [];
 		try {
+			const [known, budget] = await Promise.all([knownBlobs(env, id), storageBudget(env, userId)]);
 			const stored = await storeFiles(
 				env,
 				id,
 				[{ path: target, content: text, content_type: file.content_type }],
-				await knownBlobs(env, id),
-				await storageBudget(env, userId),
+				known,
+				budget,
 				created,
 			);
 			const next = files.map((f) => (f.path === target ? stored.files[0]! : f));
@@ -988,11 +993,13 @@ export async function restoreVersion(
 	// committing a new version that points at them.
 	return withWriteLock(env, id, async (lock) => {
 		const art = await getOwnedArtifact(env, userId, id);
-		const v = await env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
-			.bind(id, version)
-			.first<VersionRow>();
+		const [v, files] = await Promise.all([
+			env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
+				.bind(id, version)
+				.first<VersionRow>(),
+			listFiles(env, id, version),
+		]);
 		if (!v) throw new ArtifactError(`Version ${version} not found`, 404);
-		const files = await listFiles(env, id, version);
 		const note = { model: meta.model, entry: v.entry, message: meta.message || `Restored version ${version}`, source: meta.source ?? "dashboard" };
 		return commitVersion(env, art, files, note, lock);
 	});
@@ -1420,20 +1427,34 @@ export function compareFileLists(from: FileRow[], to: FileRow[]): FileComparison
 /** Largest file the dashboard is sent for a line diff. The diff runs in the browser, so this also bounds its work. */
 export const MAX_DIFF_BYTES = 1024 * 1024;
 
+const versionNotFound = (version: number) => new ArtifactError(`Version ${version} not found`, 404);
+
 async function getVersion(env: Env, artifactId: string, version: number): Promise<VersionRow> {
 	const row = Number.isInteger(version)
 		? await env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
 				.bind(artifactId, version)
 				.first<VersionRow>()
 		: null;
-	if (!row) throw new ArtifactError(`Version ${version} not found`, 404);
+	if (!row) throw versionNotFound(version);
 	return row;
 }
 
 /** Two versions of one artifact: what each one is, a preview URL for each, and which files differ. */
 export async function compareVersions(env: Env, art: ArtifactRow, fromVersion: number, toVersion: number) {
-	const [from, to] = await Promise.all([getVersion(env, art.id, fromVersion), getVersion(env, art.id, toVersion)]);
-	const [fromFiles, toFiles] = await Promise.all([listFiles(env, art.id, from.version), listFiles(env, art.id, to.version)]);
+	for (const v of [fromVersion, toVersion]) if (!Number.isInteger(v)) throw versionNotFound(v);
+	const versionRow = env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`);
+	const fileRows = env.DB.prepare(`SELECT * FROM artifact_files WHERE artifact_id = ? AND version = ?`);
+	// One batch, so one snapshot: a version deleted meanwhile is either all there or not found, never without its files.
+	const [fromRow, toRow, fromFiles, toFiles] = (await env.DB.batch([
+		versionRow.bind(art.id, fromVersion),
+		versionRow.bind(art.id, toVersion),
+		fileRows.bind(art.id, fromVersion),
+		fileRows.bind(art.id, toVersion),
+	])) as [D1Result<VersionRow>, D1Result<VersionRow>, D1Result<FileRow>, D1Result<FileRow>];
+	const from = fromRow.results[0];
+	const to = toRow.results[0];
+	if (!from) throw versionNotFound(fromVersion);
+	if (!to) throw versionNotFound(toVersion);
 	const side = async (v: VersionRow) => ({
 		version: v.version,
 		entry: v.entry,
@@ -1449,18 +1470,23 @@ export async function compareVersions(env: Env, art: ArtifactRow, fromVersion: n
 	return {
 		from: await side(from),
 		to: await side(to),
-		files: compareFileLists(fromFiles, toFiles),
+		files: compareFileLists(fromFiles.results, toFiles.results),
 		max_diff_bytes: MAX_DIFF_BYTES,
 	};
 }
 
 /** One text file from one version, for the dashboard's line diff. */
 export async function readTextFile(env: Env, art: ArtifactRow, version: number, path: string): Promise<string> {
-	await getVersion(env, art.id, version);
-	const file = await env.DB.prepare(`SELECT * FROM artifact_files WHERE artifact_id = ? AND version = ? AND path = ?`)
-		.bind(art.id, version, path)
-		.first<FileRow>();
-	if (!file) throw new ArtifactError(`No file "${path}" in version ${version}`, 404);
+	const file = Number.isInteger(version)
+		? await env.DB.prepare(`SELECT * FROM artifact_files WHERE artifact_id = ? AND version = ? AND path = ?`)
+				.bind(art.id, version, path)
+				.first<FileRow>()
+		: null;
+	if (!file) {
+		// A version's row and its files are written and deleted together, so only a missing file leaves the version in doubt.
+		await getVersion(env, art.id, version);
+		throw new ArtifactError(`No file "${path}" in version ${version}`, 404);
+	}
 	if (!isTextType(file.content_type)) throw new ArtifactError(`"${path}" isn't a text file`);
 	if (file.size > MAX_DIFF_BYTES) throw new ArtifactError(`"${path}" is too big to compare line by line`, 413);
 	const obj = await env.FILES.get(blobKey(art.id, file.sha256));
