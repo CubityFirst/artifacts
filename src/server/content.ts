@@ -48,15 +48,18 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 				410,
 			);
 		}
+		const path = rest(segments, 3);
 		// Trashed artifacts are gone here, exactly as if they had been deleted.
-		const art = await env.DB.prepare(`SELECT * FROM artifacts WHERE id = ? AND deleted_at IS NULL`).bind(token.a).first<ArtifactRow>();
+		// `prefetched` must not be looked at until every check below has passed. A link to a set version gets none:
+		// what is prefetched is always the current version's file.
+		const { art, prefetched } = await loadArtifact(env, "id", token.a, token.v ? null : pathToPrefetch(request, url, path));
 		if (!art) return renderMessage("Nothing here", "This link may be mistyped, or the owner stopped sharing it.", 404);
 		if (art.share_epoch !== token.s) return renderMessage("Link expired", "Ask the owner for a new link.", 410);
 		// A link unlocked with the password ends when the share does, even if the owner set that expiry afterwards.
 		if (token.p && art.expires_at !== null && art.expires_at <= Date.now()) {
 			return renderMessage("This link has expired", "The owner set it to stop working. Ask them for a new link if you still need it.", 410);
 		}
-		return serve(request, env, art, token.v || art.current_version, rest(segments, 3), {
+		return serve(request, env, art, token.v || art.current_version, path, prefetched, {
 			privateCache: true,
 			base,
 			compare: token.c === 1,
@@ -68,7 +71,9 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 		return renderMessage("Nothing here", "This link may be mistyped, or the owner stopped sharing it.", 404);
 	}
 	if (segments.length === 2) return Response.redirect(`${url.origin}/${slug}/${url.search}`, 301);
-	const art = await env.DB.prepare(`SELECT * FROM artifacts WHERE slug = ? AND deleted_at IS NULL`).bind(slug).first<ArtifactRow>();
+	const path = rest(segments, 2);
+	// As above: `prefetched` must not be looked at until every check below has passed.
+	const { art, prefetched } = await loadArtifact(env, "slug", slug, pathToPrefetch(request, url, path));
 	if (!art || art.visibility === "private") {
 		return renderMessage("Nothing here", "This link may be mistyped, or the owner stopped sharing it.", 404);
 	}
@@ -113,11 +118,41 @@ export async function handleContent(request: Request, env: Env): Promise<Respons
 		return renderPasswordGate(action);
 	}
 	if (request.method === "POST") return new Response("Method not allowed", { status: 405 });
-	return serve(request, env, art, art.current_version, rest(segments, 2), {
+	return serve(request, env, art, art.current_version, path, prefetched, {
 		privateCache: false,
 		base: `/${slug}/`,
 		compare: false,
 	});
+}
+
+/** The current version's file, read along with the artifact. null = there is no such file; undefined = not read. */
+type Prefetched = FileRow | null | undefined;
+
+/** The path to read along with the artifact ("" for its entry page), or null if this isn't a GET or HEAD of a file. */
+function pathToPrefetch(request: Request, url: URL, path: string): string | null {
+	if (request.method !== "GET" && request.method !== "HEAD") return null;
+	return path === "" && url.searchParams.has("zip") ? null : path;
+}
+
+/**
+ * Finds an artifact that isn't in trash and, unless `path` is null, that file of its current version in the same
+ * D1 trip. This decides nothing about access: the caller checks `art` first, and only then uses `prefetched`.
+ */
+async function loadArtifact(
+	env: Env,
+	by: "id" | "slug",
+	key: string,
+	path: string | null,
+): Promise<{ art: ArtifactRow | null; prefetched: Prefetched }> {
+	const artifact = env.DB.prepare(`SELECT * FROM artifacts WHERE ${by} = ? AND deleted_at IS NULL`).bind(key);
+	if (path === null) return { art: await artifact.first<ArtifactRow>(), prefetched: undefined };
+	const isEntry = path === "";
+	const file = env.DB.prepare(
+		`SELECT f.* FROM artifacts a JOIN artifact_files f ON f.artifact_id = a.id AND f.version = a.current_version
+		WHERE a.${by} = ? AND a.deleted_at IS NULL AND f.path = ${isEntry ? "a.entry" : "?"}`,
+	).bind(...(isEntry ? [key] : [key, path]));
+	const [arts, files] = await env.DB.batch([artifact, file]);
+	return { art: (arts.results[0] as ArtifactRow | undefined) ?? null, prefetched: (files.results[0] as FileRow | undefined) ?? null };
 }
 
 interface ServeOptions {
@@ -129,9 +164,17 @@ interface ServeOptions {
 }
 
 /** Past the access checks: the zip of the whole artifact at its root, otherwise a file. */
-function serve(request: Request, env: Env, art: ArtifactRow, version: number, path: string, opts: ServeOptions) {
+function serve(
+	request: Request,
+	env: Env,
+	art: ArtifactRow,
+	version: number,
+	path: string,
+	prefetched: Prefetched,
+	opts: ServeOptions,
+) {
 	if (path === "" && new URL(request.url).searchParams.has("zip")) return serveZip(request, env, art, version, opts);
-	return serveFile(request, env, art, version, path, opts);
+	return serveFile(request, env, art, version, path, prefetched, opts);
 }
 
 function rest(segments: string[], from: number): string {
@@ -159,6 +202,7 @@ async function serveFile(
 	art: ArtifactRow,
 	version: number,
 	path: string,
+	prefetched: Prefetched,
 	opts: ServeOptions,
 ): Promise<Response> {
 	const url = new URL(request.url);
@@ -173,7 +217,7 @@ async function serveFile(
 		entry = row.entry;
 	}
 	const wanted = isEntry ? entry : path;
-	let file = await findFile(env, art.id, version, wanted);
+	let file = prefetched === undefined ? await findFile(env, art.id, version, wanted) : prefetched;
 	if (!file && (path === "" || path.endsWith("/") || !path.split("/").pop()!.includes("."))) {
 		file = await findFile(env, art.id, version, `${path.replace(/\/$/, "")}/index.html`.replace(/^\//, ""));
 	}
