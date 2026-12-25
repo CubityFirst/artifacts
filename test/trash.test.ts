@@ -135,7 +135,8 @@ describe("soft delete visibility", () => {
 			restoreVersion(env, user.id, art.id, 1),
 			trashArtifact(env, user.id, art.id),
 		];
-		for (const p of refused) await expect(p).rejects.toMatchObject({ status: 404 });
+		// All at once: awaited in turn, one that rejects early would count as unhandled.
+		await Promise.all(refused.map((p) => expect(p).rejects.toMatchObject({ status: 404 })));
 		expect((await dashboard(user.cookie, "PUT", `/artifacts/${art.id}/sharing`, { visibility: "link" })).status).toBe(404);
 		expect((await dashboard(user.cookie, "POST", "/artifacts/bulk-sharing", { ids: [art.id], visibility: "link" })).status).toBe(404);
 
