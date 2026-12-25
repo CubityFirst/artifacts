@@ -1,6 +1,4 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker-provider.js";
+import { createMcpHandler, isLegacyRequest, McpServer, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
 	ArtifactError,
@@ -32,7 +30,7 @@ import { authenticateBearer, type TokenRow } from "./tokens.ts";
 const CORS = {
 	"access-control-allow-origin": "*",
 	"access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-	"access-control-allow-headers": "authorization, content-type, mcp-session-id, mcp-protocol-version, last-event-id",
+	"access-control-allow-headers": "authorization, content-type, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name, last-event-id",
 	"access-control-expose-headers": "mcp-session-id, www-authenticate",
 	"access-control-max-age": "86400",
 };
@@ -61,11 +59,17 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
 			{ status: 405, headers: { ...CORS, allow: "POST, OPTIONS" } },
 		);
 	}
-	const server = buildServer(env, ctx, auth.user, auth.token);
-	// Stateless: a fresh server + transport per request, JSON responses (no SSE needed for tools).
-	const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-	await server.connect(transport);
-	const response = await transport.handleRequest(request);
+	// Stateless: a fresh server per request, JSON responses (no SSE needed for tools).
+	const server = () => buildServer(env, ctx, auth.user, auth.token);
+	let response: Response;
+	if (await isLegacyRequest(request)) {
+		// Clients from before protocol 2026-07-28. createMcpHandler can serve them too, but only as an event stream.
+		const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+		await server().connect(transport);
+		response = await transport.handleRequest(request);
+	} else {
+		response = await createMcpHandler(server, { legacy: "reject" }).fetch(request);
+	}
 	const headers = new Headers(response.headers);
 	for (const [k, v] of Object.entries(CORS)) headers.set(k, v);
 	let body: BodyInit | null = response.body;
@@ -148,7 +152,8 @@ function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRo
 	const server = new McpServer(
 		{ name: "artifacts", title: "Artifacts", version: "1.0.0" },
 		{
-			jsonSchemaValidator: new CfWorkerJsonSchemaValidator(),
+			// The tools never change, so there is nothing for a client to hold a subscription open for.
+			capabilities: { tools: { listChanged: false } },
 			instructions:
 				"Hosts files and sites you publish for the user to view and share. Create with publish_artifact; change with " +
 				"edit_artifact_file (text find/replace) or update_artifact (files, title, entry). File changes create a new version. " +
