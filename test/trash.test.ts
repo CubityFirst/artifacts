@@ -137,11 +137,31 @@ describe("soft delete visibility", () => {
 		];
 		for (const p of refused) await expect(p).rejects.toMatchObject({ status: 404 });
 		expect((await dashboard(user.cookie, "PUT", `/artifacts/${art.id}/sharing`, { visibility: "link" })).status).toBe(404);
-		expect((await dashboard(user.cookie, "POST", "/artifacts/bulk-sharing", { ids: [art.id], visibility: "link" })).status).toBe(404);
+		const bulkShare = await dashboard(user.cookie, "POST", "/artifacts/bulk-sharing", { ids: [art.id], visibility: "link" });
+		expect(await bulkShare.json()).toEqual({ updated: 0 });
 
 		const stored = (await row(art.id))!;
+		expect(stored.visibility).toBe("private");
 		expect(stored.current_version).toBe(1);
 		expect(stored.title).toBe("Trash me");
+	});
+
+	it("doesn't stop bulk sharing from reaching the rest of the selection", async () => {
+		const user = await newUser();
+		const first = await publish(user.id);
+		const trashed = await publish(user.id);
+		const last = await publish(user.id);
+		const foreign = await publish((await newUser()).id);
+		await trashArtifact(env, user.id, trashed.id);
+
+		const ids = [first.id, trashed.id, foreign.id, "nope", last.id];
+		const res = await dashboard(user.cookie, "POST", "/artifacts/bulk-sharing", { ids, visibility: "private" });
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ updated: 2 });
+		expect((await content(`/${first.slug}/`)).status).toBe(404);
+		expect((await content(`/${last.slug}/`)).status).toBe(404);
+		// Someone else's artifact is skipped, not changed.
+		expect((await content(`/${foreign.slug}/`)).status).toBe(200);
 	});
 
 	it("serves the not-found page for share links, password links and preview URLs", async () => {
