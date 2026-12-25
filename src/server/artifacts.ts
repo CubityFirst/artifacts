@@ -519,10 +519,59 @@ async function discardBlobs(env: Env, artifactId: string, shas: string[], lock: 
 	}
 }
 
+/** Workers allow 6 connections waiting for a response at once; this leaves room for the database. */
+const MAX_PARALLEL_WRITES = 4;
+
+/** Decoded copies of inline files that running writes may hold together, well inside the Worker's 128 MB. */
+const MAX_HELD_BYTES = 16 * 1024 * 1024;
+
+/** Runs a few writes at once. A failed write never rejects on its own: `room` and `drain` throw its error. */
+class ParallelWrites {
+	private running = new Set<Promise<void>>();
+	private heldBytes = 0;
+	private started = 0;
+	private failure: { order: number; err: unknown } | undefined;
+
+	/** Waits until a write holding `bytes` may start; one over the limit gets to run alone. Throws once any write has failed. */
+	async room(bytes: number) {
+		while (
+			!this.failure &&
+			this.running.size > 0 &&
+			(this.running.size >= MAX_PARALLEL_WRITES || this.heldBytes + bytes > MAX_HELD_BYTES)
+		) {
+			await Promise.race(this.running);
+		}
+		if (this.failure) throw this.failure.err;
+	}
+
+	/** Starts a write without waiting for it. Call `room` first. */
+	start(bytes: number, write: () => Promise<unknown>) {
+		const order = this.started++;
+		this.heldBytes += bytes;
+		const run: Promise<void> = Promise.resolve()
+			.then(write)
+			.catch((err: unknown) => {
+				if (!this.failure || order < this.failure.order) this.failure = { order, err };
+			})
+			.then(() => {
+				this.heldBytes -= bytes;
+				this.running.delete(run);
+			});
+		this.running.add(run);
+	}
+
+	/** Waits for every running write to settle, then throws the error of the earliest-started one that failed, if any. */
+	async drain() {
+		await Promise.all(this.running);
+		if (this.failure) throw this.failure.err;
+	}
+}
+
 /**
- * Writes the given files to R2. Blobs the artifact already has (`known`) are not written again and cost no
- * quota. Every blob it does write is added to `created` as it goes, so the caller can remove them if the
- * version is not committed, including when this throws part-way.
+ * Writes the given files to R2, a few at a time; everything else happens in input order. Blobs the artifact
+ * already has (`known`) are not written again and cost no quota. Every blob it does write is added to `created`
+ * as it goes, so the caller can remove them if the version is not committed, including when this throws
+ * part-way. No write is still running by the time this returns or throws.
  */
 async function storeFiles(
 	env: Env,
@@ -535,24 +584,41 @@ async function storeFiles(
 	const seen = new Set<string>();
 	const files: StoredFile[] = [];
 	let newBytes = 0;
-	for (const input of inputs) {
-		const path = normalizePath(input.path);
-		if (seen.has(path)) throw new ArtifactError(`Duplicate path "${path}"`);
-		seen.add(path);
-		const loaded = { ...input, path };
-		const bytes = await loadBytes(env, loaded);
-		if (bytes.byteLength > LIMITS.maxFileBytes) throw new ArtifactError(`${path}: file exceeds ${mb(LIMITS.maxFileBytes)}`, 413);
-		const sha256 = await sha256Hex(bytes);
-		const content_type = loaded.content_type?.trim() || contentTypeFor(path);
-		if (!known.has(sha256)) {
-			// An early answer; the limit is enforced for real when the version is committed (writeVersion).
-			if (newBytes + bytes.byteLength > budget.remaining) throw await quotaError(env, budget.userId, newBytes + bytes.byteLength);
-			await env.FILES.put(blobKey(artifactId, sha256), bytes, { httpMetadata: { contentType: content_type } });
-			known.add(sha256);
-			created.push(sha256);
-			newBytes += bytes.byteLength;
+	const writes = new ParallelWrites();
+	try {
+		for (const input of inputs) {
+			const path = normalizePath(input.path);
+			if (seen.has(path)) throw new ArtifactError(`Duplicate path "${path}"`);
+			seen.add(path);
+			const loaded = { ...input, path };
+			// Uploaded bytes are in memory already, so writing them holds nothing extra. Inline content is decoded into a
+			// copy: make room for about that much before loading it. A URL's size isn't known up front, so it goes alone.
+			const uploaded = input.bytes !== undefined;
+			const fetched = !uploaded && input.url !== undefined;
+			if (fetched) await writes.drain();
+			else await writes.room(uploaded ? 0 : (input.content?.length ?? 0));
+			const bytes = await loadBytes(env, loaded);
+			if (bytes.byteLength > LIMITS.maxFileBytes) throw new ArtifactError(`${path}: file exceeds ${mb(LIMITS.maxFileBytes)}`, 413);
+			const sha256 = await sha256Hex(bytes);
+			const content_type = loaded.content_type?.trim() || contentTypeFor(path);
+			if (!known.has(sha256)) {
+				// An early answer; the limit is enforced for real when the version is committed (writeVersion).
+				if (newBytes + bytes.byteLength > budget.remaining) throw await quotaError(env, budget.userId, newBytes + bytes.byteLength);
+				const held = uploaded ? 0 : bytes.byteLength;
+				await writes.room(held);
+				// Recorded before the write starts, so an identical file later in this upload isn't written or counted again.
+				known.add(sha256);
+				created.push(sha256);
+				newBytes += bytes.byteLength;
+				writes.start(held, () => env.FILES.put(blobKey(artifactId, sha256), bytes, { httpMetadata: { contentType: content_type } }));
+				if (fetched) await writes.drain();
+			}
+			files.push({ path, content_type, size: bytes.byteLength, sha256 });
 		}
-		files.push({ path, content_type, size: bytes.byteLength, sha256 });
+	} finally {
+		// Callers clean up as soon as this throws, so nothing may still be writing. A failed write belongs to an earlier
+		// file than any error thrown above, so its error replaces that one.
+		await writes.drain();
 	}
 	return { files, newBytes };
 }
