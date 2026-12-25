@@ -181,7 +181,7 @@ function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRo
 					.enum(VISIBILITY)
 					.optional()
 					.describe('Default "private" (owner only), or "link" when temporary. "link": anyone with the URL. "password": URL + password.'),
-				password: z.string().optional().describe(`Required for "password"; at least ${LIMITS.minPassword} characters.`),
+				password: z.string().optional().describe(`Only with visibility "password", which requires it; at least ${LIMITS.minPassword} characters.`),
 				temporary: z
 					.boolean()
 					.optional()
@@ -380,7 +380,7 @@ function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRo
 				password: z
 					.string()
 					.optional()
-					.describe(`Required when switching to "password"; at least ${LIMITS.minPassword} characters.`),
+					.describe(`Only with visibility "password"; required when switching to it. At least ${LIMITS.minPassword} characters.`),
 				expires_at: z
 					.string()
 					.nullable()
