@@ -3,7 +3,6 @@ import {
 	api,
 	type Artifact,
 	formatBytes,
-	type Kind,
 	KIND_LABEL,
 	notifyTagsChanged,
 	onTagsChanged,
@@ -16,10 +15,10 @@ import {
 } from "../api.ts";
 import { useStorage } from "../App.tsx";
 import { ConfirmDialog, Icon, kindIcon, Thumbnail, useToast } from "../components.tsx";
+import { galleryFilters, galleryQuery } from "../pageData.ts";
 import { Link, navigate, useLocation } from "../router.tsx";
 import { TagInput, tagHref, useTags } from "../tags.tsx";
 
-const PAGE = 48;
 const SORTS = [
 	["updated", "Recently updated"],
 	["created", "Recently created"],
@@ -36,11 +35,7 @@ const VIEWS: { value: Visibility | ""; label: string; hint: string }[] = [
 
 export function GalleryPage() {
 	const { search } = useLocation();
-	const visibility = (search.get("visibility") ?? "") as Visibility | "";
-	const kind = (search.get("kind") ?? "") as Kind | "";
-	const sort = search.get("sort") ?? "updated";
-	const q = search.get("q") ?? "";
-	const tag = search.get("tag") ?? "";
+	const { q, kind, visibility, tag, sort } = galleryFilters(search);
 	const toast = useToast();
 	const { refresh: refreshStorage } = useStorage();
 	const allTags = useTags();
@@ -105,7 +100,7 @@ export function GalleryPage() {
 			const id = ++reqId.current;
 			setLoading(true);
 			try {
-				const res = await api.list({ q, kind, visibility, tag, sort, limit: PAGE, offset });
+				const res = await api.list(galleryQuery({ q, kind, visibility, tag, sort }, offset));
 				if (id !== reqId.current) return;
 				setData(res);
 				setItems((prev) => (offset === 0 ? res.items : [...prev, ...res.items]));

@@ -17,6 +17,7 @@ import {
 } from "../api.ts";
 import { useStorage } from "../App.tsx";
 import { ConfirmDialog, CopyButton, Icon, kindIcon, useToast } from "../components.tsx";
+import { viewedVersion } from "../pageData.ts";
 import { Link, navigate, useLocation } from "../router.tsx";
 import { TagInput, useTags } from "../tags.tsx";
 import { VisibilityBadge } from "./Gallery.tsx";
@@ -26,7 +27,7 @@ type Device = "desktop" | "tablet" | "phone";
 
 export function DetailPage({ id }: { id: string }) {
 	const { search } = useLocation();
-	const versionParam = Number(search.get("v") || 0) || undefined;
+	const versionParam = viewedVersion(search);
 	const [art, setArt] = useState<ArtifactDetail | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [device, setDevice] = useState<Device>("desktop");
@@ -97,7 +98,7 @@ export function DetailPage({ id }: { id: string }) {
 		if (res.freed_bytes > 0) refreshStorage();
 		// Read the live URL, not this render's: the user may have moved on (or changed version) while the delete ran.
 		if (location.pathname !== `/a/${id}`) return;
-		const shown = Number(new URLSearchParams(location.search).get("v") || 0) || undefined;
+		const shown = viewedVersion(new URLSearchParams(location.search));
 		// The version on screen is gone: show the latest. Changing the URL reloads the page's data.
 		if (shown && res.versions.includes(shown)) return navigate(`/a/${id}`, { replace: true });
 		const n = ++fetchSeq.current;
