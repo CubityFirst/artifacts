@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { win32 } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -12,8 +13,8 @@ const TOKEN = `art_${"x".repeat(24)}`;
 const FAKE_WINDOWS = `data:text/javascript,${encodeURIComponent(`
 import child_process from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-child_process.spawnSync = (_file, args, { input, env }) => {
-	console.error("CALL " + JSON.stringify({ args, input, target: env?.ARTIFACTS_CRED_TARGET }));
+child_process.spawnSync = (file, args, { cwd, input, env }) => {
+	console.error("CALL " + JSON.stringify({ file, cwd, args, input, target: env?.ARTIFACTS_CRED_TARGET }));
 	return { status: 0, stdout: "${TOKEN}", stderr: "" };
 };
 syncBuiltinESMExports();
@@ -53,6 +54,13 @@ for (const [command, input] of [["whoami"], ["login", TOKEN], ["logout"]]) {
 		assert.equal(other.target, `artifacts:127.0.0.1:${port}`);
 		assert.deepEqual(one.args, other.args);
 		assert.equal(one.input, input ?? "");
+	});
+
+	test(`${command} uses the PowerShell in the Windows folder`, async () => {
+		const [{ file, cwd }] = await helperCalls(command, `http://localhost:${port}`, input);
+		const folder = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0");
+		assert.equal(file, win32.join(folder, "powershell.exe"));
+		assert.equal(cwd, folder);
 	});
 }
 
