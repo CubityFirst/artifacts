@@ -78,10 +78,21 @@ describe("sharing changes made at the same time", () => {
 		expect(await row(art.id)).toMatchObject({ visibility: "link", password_hash: null, expires_at, delete_on_expiry: 1 });
 	});
 
-	it("don't bring visibility back with a new password", async () => {
+	it("refuse a new password once the share stopped using one", async () => {
+		for (const visibility of ["private", "link"] as const) {
+			const art = await publish({ visibility: "password", password: PASSWORD });
+			const change = overlap(art.id, { password: "another one" }, () => setSharing(env, USER, art.id, { visibility }));
+			await expect(change).rejects.toMatchObject({ status: 409 });
+			expect(await row(art.id)).toMatchObject({ visibility, password_hash: null, share_epoch: art.share_epoch + 1 });
+		}
+	});
+
+	it("protect the share when a new password comes with its visibility", async () => {
 		const art = await publish({ visibility: "password", password: PASSWORD });
-		await overlap(art.id, { password: "another one" }, () => setSharing(env, USER, art.id, { visibility: "private" }));
-		expect(await row(art.id)).toMatchObject({ visibility: "private", password_hash: null });
+		const input: SharingInput = { visibility: "password", password: "another one" };
+		const saved = await overlap(art.id, input, () => setSharing(env, USER, art.id, { visibility: "link" }));
+		expect(saved).toMatchObject({ visibility: "password", share_epoch: art.share_epoch + 2 });
+		expect(await verifyPassword("another one", saved.password_hash!)).toBe(true);
 	});
 
 	it("are refused when the settings no longer fit together", async () => {

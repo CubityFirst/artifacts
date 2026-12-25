@@ -1147,19 +1147,19 @@ export async function setSharing(env: Env, userId: string, id: string, input: Sh
 	const nextExpiry = "IIF(?4, ?5, expires_at)";
 	const [res] = await env.DB.batch([
 		env.DB.prepare(
-			// "Never expires" keeps the artifact, even one that was temporary. The last two conditions repeat the checks
-			// above for a row that has changed since.
+			// "Never expires" keeps the artifact, even one that was temporary. The last three conditions repeat the checks
+			// above for a row that has changed since, so a new password is never dropped without saying so.
 			`UPDATE artifacts SET
 			   visibility = ${nextVisibility},
 			   password_hash = CASE ${nextVisibility} WHEN 'password' THEN COALESCE(?3, password_hash) END,
 			   expires_at = ${nextExpiry},
 			   delete_on_expiry = IIF(${nextExpiry} IS NULL, 0, COALESCE(?6, delete_on_expiry)),
 			   slug = COALESCE(?7, slug),
-			   share_epoch = share_epoch + (?7 IS NOT NULL OR ${nextVisibility} <> visibility
-			     OR (?3 IS NOT NULL AND ${nextVisibility} = 'password')),
+			   share_epoch = share_epoch + (?7 IS NOT NULL OR ?3 IS NOT NULL OR ${nextVisibility} <> visibility),
 			   updated_at = ?8
 			 WHERE id = ?1 AND deleted_at IS NULL
 			   AND (${nextVisibility} <> 'password' OR COALESCE(?3, password_hash) IS NOT NULL)
+			   AND (?3 IS NULL OR ${nextVisibility} = 'password')
 			   AND (COALESCE(?6, 0) = 0 OR ${nextExpiry} IS NOT NULL)`,
 		).bind(
 			id,
@@ -1167,7 +1167,7 @@ export async function setSharing(env: Env, userId: string, id: string, input: Sh
 			newHash,
 			input.expires_at === undefined ? 0 : 1,
 			input.expires_at ?? null,
-			input.delete_on_expiry === undefined ? null : Number(input.delete_on_expiry),
+			input.delete_on_expiry == null ? null : Number(input.delete_on_expiry),
 			input.regenerate_link ? randomId(12) : null,
 			Date.now(),
 		),
