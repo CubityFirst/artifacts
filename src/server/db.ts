@@ -214,9 +214,12 @@ export function ensureSchema(db: D1Database): Promise<void> {
 }
 
 async function migrate(db: D1Database) {
-	await db.prepare(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`).run();
-	const row = await db.prepare(`SELECT MAX(version) AS v FROM schema_version`).first<{ v: number | null }>();
-	const current = row?.v ?? 0;
+	// One batch, so an up-to-date database costs a new isolate a single round trip.
+	const [, version] = await db.batch<{ v: number | null }>([
+		db.prepare(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`),
+		db.prepare(`SELECT MAX(version) AS v FROM schema_version`),
+	]);
+	const current = version.results[0]?.v ?? 0;
 	for (let i = current; i < MIGRATIONS.length; i++) {
 		await db.batch([
 			...MIGRATIONS[i].map((sql) => db.prepare(sql)),

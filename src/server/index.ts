@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { type Handler, Hono } from "hono";
 import { api } from "./api.ts";
 import { deleteUserData, purgeTrash, trashExpired } from "./artifacts.ts";
 import { type AppEnv, authRoutes, sessionMiddleware } from "./auth.ts";
@@ -10,6 +10,7 @@ import { backfillThumbnails } from "./thumbnails.ts";
 import { upload } from "./upload.ts";
 
 const app = new Hono<AppEnv>();
+const serveAsset: Handler<AppEnv> = (c) => c.env.ASSETS.fetch(c.req.raw);
 
 app.use("/api/*", sessionMiddleware);
 app.use("/auth/*", sessionMiddleware);
@@ -19,7 +20,7 @@ app.all("/mcp", (c) => handleMcp(c.req.raw, c.env, c.executionCtx as ExecutionCo
 app.route("/v1", upload);
 app.get("/healthz", (c) => c.text("ok"));
 // Everything else is the dashboard SPA (static assets, with index.html as the fallback).
-app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
+app.all("*", serveAsset);
 
 app.onError((err, c) => {
 	console.error("Unhandled error:", err);
@@ -67,13 +68,31 @@ function withHeaders(res: Response, extra: Record<string, string>): Response {
 	return out;
 }
 
+/**
+ * Whether only the static-files route handles this request, so nothing in it reads D1. Asks the router instead of
+ * keeping a list of paths: any other route or middleware that matches, including one added later, makes it false.
+ */
+function isStaticRequest(request: Request, env: Env): boolean {
+	// Hono answers HEAD with the GET routes.
+	const method = request.method === "HEAD" ? "GET" : request.method;
+	const [matched] = app.router.match(method, app.getPath(request, { env }));
+	return matched.length === 1 && matched[0][0][0] === serveAsset;
+}
+
 export default {
 	async fetch(request, env, ctx) {
-		await ensureSchema(env.DB);
 		const host = new URL(request.url).host;
 		if (host === new URL(env.CONTENT_ORIGIN).host && env.CONTENT_ORIGIN !== env.APP_ORIGIN) {
+			await ensureSchema(env.DB);
 			const res = await handleContent(request, env);
 			return env.CONTENT_ORIGIN.startsWith("https://") ? withHeaders(res, HSTS) : res;
+		}
+		const schema = ensureSchema(env.DB);
+		if (isStaticRequest(request, env)) {
+			// Started early for the API calls that follow the page. If it fails, the next request tries again.
+			ctx.waitUntil(schema.catch((err) => console.error("Schema check failed:", err)));
+		} else {
+			await schema;
 		}
 		return withHeaders(await app.fetch(request, env, ctx), dashboardHeaders(env));
 	},
