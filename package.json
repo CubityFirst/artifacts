@@ -15,8 +15,7 @@
 		"oidc": "node scripts/oidc-client.mjs"
 	},
 	"dependencies": {
-		"@cfworker/json-schema": "^4.1.6",
-		"@modelcontextprotocol/sdk": "^1.32.2",
+		"@modelcontextprotocol/server": "^2.6.0",
 		"hono": "^4.13.19",
 		"marked": "^18.2.1",
 		"openid-client": "^6.9.0",
