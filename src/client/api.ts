@@ -1,3 +1,5 @@
+import { earlyResponse } from "./early.ts";
+
 export type Kind = "html" | "markdown" | "image" | "video" | "audio" | "pdf" | "code" | "text" | "data" | "file";
 export type Visibility = "private" | "link" | "password";
 
@@ -176,24 +178,44 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 	return data as T;
 }
 
+interface ArtifactList {
+	items: Artifact[];
+	total: number;
+	limit: number;
+	offset: number;
+	stats: { kind: Kind; n: number; bytes: number }[];
+	/** Whether the server captures thumbnails. When it doesn't (local dev), cards fall back to live previews. */
+	thumbnails: boolean;
+}
+
+function listPath(params: Record<string, string | number | undefined>) {
+	const qs = new URLSearchParams();
+	for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") qs.set(k, String(v));
+	return `/artifacts?${qs}`;
+}
+const artifactPath = (id: string, version?: number) => `/artifacts/${id}${version ? `?version=${version}` : ""}`;
+
+// The first page's data, requested before the app knows who is signed in (see pageData.ts).
+const early = earlyResponse();
+const holdEarly = (path: string) => early.hold(path, request("GET", path));
+export const loadEarly = {
+	list: (params: Parameters<typeof listPath>[0]) => holdEarly(listPath(params)),
+	get: (id: string, version?: number) => holdEarly(artifactPath(id, version)),
+};
+export const dropEarly = early.drop;
+/** GET for a page's main data: the early response if it was for this path, the network otherwise. */
+const getPage = <T>(path: string) => (early.take(path) as Promise<T> | null) ?? request<T>("GET", path);
+
 export const api = {
-	me: () => request<Me>("GET", "/me"),
+	me: () =>
+		request<Me>("GET", "/me").catch((err) => {
+			// Signed out (or unreachable): no page will ask for its data.
+			dropEarly();
+			throw err;
+		}),
 	storage: () => request<StorageUsage>("GET", "/storage"),
-	list: (params: Record<string, string | number | undefined>) => {
-		const qs = new URLSearchParams();
-		for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") qs.set(k, String(v));
-		return request<{
-			items: Artifact[];
-			total: number;
-			limit: number;
-			offset: number;
-			stats: { kind: Kind; n: number; bytes: number }[];
-			/** Whether the server captures thumbnails. When it doesn't (local dev), cards fall back to live previews. */
-			thumbnails: boolean;
-		}>("GET", `/artifacts?${qs}`);
-	},
-	get: (id: string, version?: number) =>
-		request<ArtifactDetail>("GET", `/artifacts/${id}${version ? `?version=${version}` : ""}`),
+	list: (params: Parameters<typeof listPath>[0]) => getPage<ArtifactList>(listPath(params)),
+	get: (id: string, version?: number) => getPage<ArtifactDetail>(artifactPath(id, version)),
 	update: (id: string, body: { title?: string; description?: string; tags?: string[] }) =>
 		request<Artifact>("PATCH", `/artifacts/${id}`, body),
 	share: (

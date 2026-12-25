@@ -1361,20 +1361,34 @@ export function compareFileLists(from: FileRow[], to: FileRow[]): FileComparison
 /** Largest file the dashboard is sent for a line diff. The diff runs in the browser, so this also bounds its work. */
 export const MAX_DIFF_BYTES = 1024 * 1024;
 
+const versionNotFound = (version: number) => new ArtifactError(`Version ${version} not found`, 404);
+
 async function getVersion(env: Env, artifactId: string, version: number): Promise<VersionRow> {
 	const row = Number.isInteger(version)
 		? await env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`)
 				.bind(artifactId, version)
 				.first<VersionRow>()
 		: null;
-	if (!row) throw new ArtifactError(`Version ${version} not found`, 404);
+	if (!row) throw versionNotFound(version);
 	return row;
 }
 
 /** Two versions of one artifact: what each one is, a preview URL for each, and which files differ. */
 export async function compareVersions(env: Env, art: ArtifactRow, fromVersion: number, toVersion: number) {
-	const [from, to] = await Promise.all([getVersion(env, art.id, fromVersion), getVersion(env, art.id, toVersion)]);
-	const [fromFiles, toFiles] = await Promise.all([listFiles(env, art.id, from.version), listFiles(env, art.id, to.version)]);
+	for (const v of [fromVersion, toVersion]) if (!Number.isInteger(v)) throw versionNotFound(v);
+	const versionRow = env.DB.prepare(`SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?`);
+	const fileRows = env.DB.prepare(`SELECT * FROM artifact_files WHERE artifact_id = ? AND version = ?`);
+	// One batch, so one snapshot: a version deleted meanwhile is either all there or not found, never without its files.
+	const [fromRow, toRow, fromFiles, toFiles] = (await env.DB.batch([
+		versionRow.bind(art.id, fromVersion),
+		versionRow.bind(art.id, toVersion),
+		fileRows.bind(art.id, fromVersion),
+		fileRows.bind(art.id, toVersion),
+	])) as [D1Result<VersionRow>, D1Result<VersionRow>, D1Result<FileRow>, D1Result<FileRow>];
+	const from = fromRow.results[0];
+	const to = toRow.results[0];
+	if (!from) throw versionNotFound(fromVersion);
+	if (!to) throw versionNotFound(toVersion);
 	const side = async (v: VersionRow) => ({
 		version: v.version,
 		entry: v.entry,
@@ -1390,18 +1404,23 @@ export async function compareVersions(env: Env, art: ArtifactRow, fromVersion: n
 	return {
 		from: await side(from),
 		to: await side(to),
-		files: compareFileLists(fromFiles, toFiles),
+		files: compareFileLists(fromFiles.results, toFiles.results),
 		max_diff_bytes: MAX_DIFF_BYTES,
 	};
 }
 
 /** One text file from one version, for the dashboard's line diff. */
 export async function readTextFile(env: Env, art: ArtifactRow, version: number, path: string): Promise<string> {
-	await getVersion(env, art.id, version);
-	const file = await env.DB.prepare(`SELECT * FROM artifact_files WHERE artifact_id = ? AND version = ? AND path = ?`)
-		.bind(art.id, version, path)
-		.first<FileRow>();
-	if (!file) throw new ArtifactError(`No file "${path}" in version ${version}`, 404);
+	const file = Number.isInteger(version)
+		? await env.DB.prepare(`SELECT * FROM artifact_files WHERE artifact_id = ? AND version = ? AND path = ?`)
+				.bind(art.id, version, path)
+				.first<FileRow>()
+		: null;
+	if (!file) {
+		// A version's row and its files are written and deleted together, so only a missing file leaves the version in doubt.
+		await getVersion(env, art.id, version);
+		throw new ArtifactError(`No file "${path}" in version ${version}`, 404);
+	}
 	if (!isTextType(file.content_type)) throw new ArtifactError(`"${path}" isn't a text file`);
 	if (file.size > MAX_DIFF_BYTES) throw new ArtifactError(`"${path}" is too big to compare line by line`, 413);
 	const obj = await env.FILES.get(blobKey(art.id, file.sha256));
