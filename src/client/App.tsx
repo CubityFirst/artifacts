@@ -7,8 +7,9 @@ import { DetailPage } from "./pages/Detail.tsx";
 import { GalleryPage } from "./pages/Gallery.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
 import { TrashPage } from "./pages/Trash.tsx";
+import { dueOnReturn } from "./refresh.ts";
 import { Link, match, useLocation } from "./router.tsx";
-import { SidebarTags } from "./tags.tsx";
+import { SidebarTags, TagsContext, useLoadTags } from "./tags.tsx";
 
 const MeContext = createContext<Me | null>(null);
 export const useMe = () => useContext(MeContext)!;
@@ -112,6 +113,7 @@ function Shell() {
 	const onDetail = match("/a/:id", pathname) !== null || match("/a/:id/compare", pathname) !== null;
 	const [collapsed, toggleSidebar] = useSidebarCollapsed(onDetail);
 	const storage = useStorageUsage(pathname);
+	const tags = useLoadTags(pathname);
 
 	let page: React.ReactNode;
 	let params: Record<string, string> | null;
@@ -130,85 +132,87 @@ function Shell() {
 
 	return (
 		<StorageContext.Provider value={storage}>
-			<div className={collapsed ? "shell collapsed" : "shell"}>
-				<aside className="sidebar" id="sidebar">
-					<div className="sidebar-head">
-						<Link href="/" className="brand" title={collapsed ? "Artifacts" : undefined}>
-							<img src="/icon.svg" alt="" width={26} height={26} />
-							<span>Artifacts</span>
-						</Link>
-						<button
-							type="button"
-							className="icon-btn sidebar-toggle"
-							aria-controls="sidebar"
-							aria-expanded={!collapsed}
-							aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-							title={`${collapsed ? "Expand" : "Collapse"} sidebar ([)`}
-							onClick={toggleSidebar}
-						>
-							<Icon name="sidebar" />
-						</button>
-					</div>
-					<nav aria-label="Main">
-						{nav.map((n) => (
-							<Link
-								key={n.href}
-								href={n.href}
-								className="nav-item"
-								aria-current={n.active ? "page" : undefined}
-								title={collapsed ? n.label : undefined}
-							>
-								<Icon name={n.icon} />
-								<span>{n.label}</span>
+			<TagsContext.Provider value={tags}>
+				<div className={collapsed ? "shell collapsed" : "shell"}>
+					<aside className="sidebar" id="sidebar">
+						<div className="sidebar-head">
+							<Link href="/" className="brand" title={collapsed ? "Artifacts" : undefined}>
+								<img src="/icon.svg" alt="" width={26} height={26} />
+								<span>Artifacts</span>
 							</Link>
-						))}
-						<div className="nav-sep" />
-						<Link
-							href="/settings"
-							className="nav-item"
-							aria-current={pathname === "/settings" ? "page" : undefined}
-							title={collapsed ? "Connect & settings" : undefined}
-						>
-							<Icon name="plug" />
-							<span>Connect &amp; settings</span>
-						</Link>
-						{me.user.is_admin ? (
-							<Link
-								href="/admin"
-								className="nav-item"
-								aria-current={pathname === "/admin" ? "page" : undefined}
-								title={collapsed ? "Admin" : undefined}
+							<button
+								type="button"
+								className="icon-btn sidebar-toggle"
+								aria-controls="sidebar"
+								aria-expanded={!collapsed}
+								aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+								title={`${collapsed ? "Expand" : "Collapse"} sidebar ([)`}
+								onClick={toggleSidebar}
 							>
-								<Icon name="shield" />
-								<span>Admin</span>
-							</Link>
-						) : null}
-					</nav>
-					<SidebarTags onGallery={onGallery} />
-					{storage.usage ? <SidebarStorage usage={storage.usage} /> : null}
-					<div className="sidebar-user">
-						<span className="sidebar-avatar" title={collapsed ? name : undefined}>
-							<Avatar name={name} src={me.user.picture} size={30} />
-						</span>
-						<div className="sidebar-user-text">
-							<strong>{me.user.name || me.user.email}</strong>
-							{me.user.name && me.user.email ? <span>{me.user.email}</span> : null}
+								<Icon name="sidebar" />
+							</button>
 						</div>
-						<button
-							type="button"
-							className="icon-btn"
-							aria-label="Sign out"
-							title="Sign out"
-							onClick={async () => {
-								window.location.href = await api.logout();
-							}}
-						>
-							<Icon name="logout" />
-						</button>
-					</div>
-				</aside>
-				<div className="main">{page}</div>
-			</div>
+						<nav aria-label="Main">
+							{nav.map((n) => (
+								<Link
+									key={n.href}
+									href={n.href}
+									className="nav-item"
+									aria-current={n.active ? "page" : undefined}
+									title={collapsed ? n.label : undefined}
+								>
+									<Icon name={n.icon} />
+									<span>{n.label}</span>
+								</Link>
+							))}
+							<div className="nav-sep" />
+							<Link
+								href="/settings"
+								className="nav-item"
+								aria-current={pathname === "/settings" ? "page" : undefined}
+								title={collapsed ? "Connect & settings" : undefined}
+							>
+								<Icon name="plug" />
+								<span>Connect &amp; settings</span>
+							</Link>
+							{me.user.is_admin ? (
+								<Link
+									href="/admin"
+									className="nav-item"
+									aria-current={pathname === "/admin" ? "page" : undefined}
+									title={collapsed ? "Admin" : undefined}
+								>
+									<Icon name="shield" />
+									<span>Admin</span>
+								</Link>
+							) : null}
+						</nav>
+						<SidebarTags onGallery={onGallery} />
+						{storage.usage ? <SidebarStorage usage={storage.usage} /> : null}
+						<div className="sidebar-user">
+							<span className="sidebar-avatar" title={collapsed ? name : undefined}>
+								<Avatar name={name} src={me.user.picture} size={30} />
+							</span>
+							<div className="sidebar-user-text">
+								<strong>{me.user.name || me.user.email}</strong>
+								{me.user.name && me.user.email ? <span>{me.user.email}</span> : null}
+							</div>
+							<button
+								type="button"
+								className="icon-btn"
+								aria-label="Sign out"
+								title="Sign out"
+								onClick={async () => {
+									window.location.href = await api.logout();
+								}}
+							>
+								<Icon name="logout" />
+							</button>
+						</div>
+					</aside>
+					<div className="main">{page}</div>
+				</div>
+			</TagsContext.Provider>
 		</StorageContext.Provider>
 	);
 }
@@ -234,15 +238,18 @@ function SidebarStorage({ usage }: { usage: StorageUsage }) {
 }
 
 /**
- * Loads storage use, and loads it again on every page change and when the tab regains focus: uploads from
- * assistants and scripts happen outside the dashboard. Pages that free space call `refresh` themselves.
+ * Loads storage use, and loads it again on every page change and on coming back to the dashboard (unless it was
+ * just refreshed): uploads from assistants and scripts happen outside it. Pages that free space call `refresh`
+ * themselves, which always loads.
  */
 function useStorageUsage(pathname: string) {
 	const [usage, setUsage] = useState<StorageUsage | null>(null);
 	const [failed, setFailed] = useState(false);
 	const latest = useRef(0);
+	const refreshedAt = useRef<number | null>(null);
 	const refresh = useCallback(() => {
 		const call = ++latest.current;
+		refreshedAt.current = Date.now();
 		// Ignore answers that arrive out of order. A failed refresh keeps the last known figures; `failed` lets
 		// Settings say so instead of loading forever when there are none.
 		api.storage().then(
@@ -251,21 +258,26 @@ function useStorageUsage(pathname: string) {
 				setUsage(u);
 				setFailed(false);
 			},
-			() => call === latest.current && setFailed(true),
+			() => {
+				if (call !== latest.current) return;
+				setFailed(true);
+				// Let the next return to the dashboard try again right away.
+				refreshedAt.current = null;
+			},
 		);
 	}, []);
 	useEffect(refresh, [pathname, refresh]);
 	useEffect(() => {
-		// Switching tabs only fires visibilitychange; coming back from another app while the tab stayed visible only
-		// fires focus.
-		const onVisible = () => {
-			if (document.visibilityState === "visible") refresh();
+		// Switching to this tab usually fires both, about 2 ms apart. Coming back from another app while the tab stayed
+		// visible only fires focus, and so does every click from the preview's iframe back into the dashboard.
+		const onReturn = () => {
+			if (document.visibilityState === "visible" && dueOnReturn(refreshedAt.current, Date.now())) refresh();
 		};
-		document.addEventListener("visibilitychange", onVisible);
-		window.addEventListener("focus", refresh);
+		document.addEventListener("visibilitychange", onReturn);
+		window.addEventListener("focus", onReturn);
 		return () => {
-			document.removeEventListener("visibilitychange", onVisible);
-			window.removeEventListener("focus", refresh);
+			document.removeEventListener("visibilitychange", onReturn);
+			window.removeEventListener("focus", onReturn);
 		};
 	}, [refresh]);
 	return useMemo(() => ({ usage, failed, refresh }), [usage, failed, refresh]);

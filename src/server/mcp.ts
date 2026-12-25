@@ -289,21 +289,23 @@ function buildServer(env: Env, ctx: ExecutionContext, user: User, token: TokenRo
 			if (!versions.some((x) => x.version === v)) throw new ArtifactError(`Version ${v} not found`, 404);
 			const wanted = Array.isArray(include_content) ? new Set(include_content) : null;
 			let budget = 200 * 1024;
-			const out = [];
-			for (const f of files) {
-				const entry: Record<string, unknown> = { path: f.path, content_type: f.content_type, size: f.size };
-				const want = include_content === true ? isTextType(f.content_type) : !!wanted?.has(f.path);
-				if (want) {
-					if (!isTextType(f.content_type)) entry.content_omitted = "binary file";
-					else if (f.size > budget) entry.content_omitted = "over the 200 KB read budget; request this path on its own";
-					else {
-						const obj = await env.FILES.get(blobKey(id, f.sha256));
-						entry.content = (await obj?.text()) ?? "";
-						budget -= f.size;
+			// Read together, but the budget is spent before the first await, so which files fit still follows their order.
+			const out = await Promise.all(
+				files.map(async (f) => {
+					const entry: Record<string, unknown> = { path: f.path, content_type: f.content_type, size: f.size };
+					const want = include_content === true ? isTextType(f.content_type) : !!wanted?.has(f.path);
+					if (want) {
+						if (!isTextType(f.content_type)) entry.content_omitted = "binary file";
+						else if (f.size > budget) entry.content_omitted = "over the 200 KB read budget; request this path on its own";
+						else {
+							budget -= f.size;
+							const obj = await env.FILES.get(blobKey(id, f.sha256));
+							entry.content = (await obj?.text()) ?? "";
+						}
 					}
-				}
-				out.push(entry);
-			}
+					return entry;
+				}),
+			);
 			return {
 				...serializeArtifact(env, art),
 				viewing_version: v,
