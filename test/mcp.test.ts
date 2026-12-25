@@ -161,11 +161,12 @@ describe.each(CLIENTS)("an MCP client, $name", ({ protocol, rpc }) => {
 		expect(await unknown.json()).toEqual({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "Tool nope not found" } });
 	});
 
-	it("gets 401 without a token, 405 for GET, 200 for DELETE and 202 for a notification", async () => {
+	it("gets 401 without a token, 405 for GET, an answer to DELETE and 202 for a notification", async () => {
 		const version = { "mcp-protocol-version": protocol };
 		for (const method of ["GET", "POST", "DELETE"]) expect((await mcp(method, null, undefined, version)).status).toBe(401);
 		expect((await mcp("GET", token, undefined, version)).status).toBe(405);
-		expect((await mcp("DELETE", token, undefined, version)).status).toBe(200);
+		// DELETE ends a session, and the newer protocol has none.
+		expect((await mcp("DELETE", token, undefined, version)).status).toBe(protocol === PROTOCOL ? 200 : 400);
 		const note = await mcp("POST", token, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } }, version);
 		expect(note.status).toBe(202);
 		expect(await note.text()).toBe("");
