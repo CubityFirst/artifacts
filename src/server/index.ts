@@ -118,35 +118,41 @@ async function purgeExpiredTrash(env: Env) {
 	if (deleted || remaining) console.log(`Trash purge: deleted ${deleted}, ${remaining} left for the next run`);
 }
 
+/** The part of cubityfirst-auth's IdentityService used here (docs/CONNECTING.md in that repo). */
 interface IdentityService {
-	listDeletedUsers(sinceMs: number): Promise<unknown>;
+	/** Accounts deleted after `sinceMs` (exclusive), oldest first. `userId` is the OIDC `sub`. */
+	listDeletedUsers(sinceMs: number, limit: number): Promise<Array<{ userId: string; deletedAt: number }>>;
 }
+
+const DELETED_USERS_PAGE = 100;
 
 /** Removes local data for accounts deleted at the identity provider. */
 async function syncDeletedUsers(env: Env) {
-	const since = Number((await getMeta(env.DB, "identity_deleted_since")) ?? 0);
-	// Next poll starts from when this one began; overlap is harmless because deletion is idempotent.
-	const startedAt = Date.now();
-	let deleted: unknown;
-	try {
-		deleted = await (env.IDENTITY as unknown as IdentityService).listDeletedUsers(since);
-	} catch (err) {
-		console.warn("IdentityService.listDeletedUsers unavailable:", err instanceof Error ? err.message : err);
-		return;
-	}
-	const list = Array.isArray(deleted)
-		? deleted
-		: Array.isArray((deleted as { users?: unknown[] })?.users)
-			? (deleted as { users: unknown[] }).users
-			: [];
-	for (const item of list) {
-		const sub = typeof item === "string" ? item : ((item as { sub?: string }).sub ?? (item as { id?: string }).id);
-		if (!sub) continue;
-		const user = await env.DB.prepare(`SELECT id FROM users WHERE sub = ?`).bind(sub).first<{ id: string }>();
-		if (user) {
-			await deleteUserData(env, user.id);
-			console.log(`Deleted local data for removed identity sub=${sub}`);
+	const identity = env.IDENTITY as unknown as IdentityService;
+	// The time of the last deletion handled. Not the older "identity_deleted_since", which moved on past deletions
+	// that were never applied, so this starts from the beginning once.
+	let cursor = Number((await getMeta(env.DB, "identity_deleted_cursor")) ?? 0);
+	for (;;) {
+		let deleted: Awaited<ReturnType<IdentityService["listDeletedUsers"]>>;
+		try {
+			// From 1 ms earlier: two accounts can be deleted in the same millisecond, and seeing one twice is harmless.
+			deleted = await identity.listDeletedUsers(cursor - 1, DELETED_USERS_PAGE);
+		} catch (err) {
+			console.warn("IdentityService.listDeletedUsers unavailable:", err instanceof Error ? err.message : err);
+			return;
 		}
+		for (const { userId: sub } of deleted) {
+			const user = await env.DB.prepare(`SELECT id FROM users WHERE sub = ?`).bind(sub).first<{ id: string }>();
+			if (user) {
+				await deleteUserData(env, user.id);
+				console.log(`Deleted local data for removed identity sub=${sub}`);
+			}
+		}
+		// Only now, so a deletion that failed is tried again next hour.
+		const last = deleted.at(-1)?.deletedAt ?? cursor;
+		if (last === cursor) return;
+		await setMeta(env.DB, "identity_deleted_cursor", String(last));
+		if (deleted.length < DELETED_USERS_PAGE) return;
+		cursor = last;
 	}
-	await setMeta(env.DB, "identity_deleted_since", String(startedAt));
 }
