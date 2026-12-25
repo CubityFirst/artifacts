@@ -1221,6 +1221,24 @@ export async function trashArtifact(env: Env, userId: string, id: string): Promi
 }
 
 /**
+ * trashArtifact for a whole selection, in one statement, so either all of it moves or none does. Returns the ids it
+ * moved, each once, in the order given; ids that are missing, someone else's or already in trash are skipped.
+ */
+export async function trashArtifacts(env: Env, userId: string, ids: string[]): Promise<string[]> {
+	const wanted = [...new Set(ids)];
+	if (!wanted.length) return [];
+	// The + keeps SQLite off the user_id index, which would read every artifact the user has instead of just these.
+	const { results } = await env.DB.prepare(
+		`UPDATE artifacts SET deleted_at = ?, visibility = 'private', password_hash = NULL, share_epoch = share_epoch + 1
+		 WHERE +user_id = ? AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?)) RETURNING id`,
+	)
+		.bind(Date.now(), userId, JSON.stringify(wanted))
+		.all<{ id: string }>();
+	const moved = new Set(results.map((r) => r.id));
+	return wanted.filter((id) => moved.has(id));
+}
+
+/**
  * Moves temporary artifacts whose expiry has passed to trash, exactly as a manual delete would (private, links
  * revoked). It also clears delete_on_expiry, so restoring one from trash keeps it instead of re-trashing it an
  * hour later. Returns how many it moved.
