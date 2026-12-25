@@ -1,8 +1,11 @@
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { type ArtifactRow, createArtifact, setSharing, type SharingInput, trashArtifact } from "../src/server/artifacts.ts";
-import { verifyPassword } from "../src/server/crypto.ts";
+import { sessionCookieName } from "../src/server/auth.ts";
+import { randomId, sha256Hex, verifyPassword } from "../src/server/crypto.ts";
 import { ensureSchema } from "../src/server/db.ts";
+import worker from "../src/server/index.ts";
 
 const USER = "sharing-user";
 const PASSWORD = "correct horse";
@@ -140,5 +143,55 @@ describe("a single sharing change", () => {
 		await expect(setSharing(env, USER, art.id, { expires_at: Date.now() - 1 })).rejects.toMatchObject({ status: 400 });
 		await expect(setSharing(env, USER, art.id, { expires_at: Number.NaN })).rejects.toMatchObject({ status: 400 });
 		expect(await row(art.id)).toMatchObject({ visibility: "link", expires_at: null, share_epoch: art.share_epoch });
+	});
+});
+
+describe("PUT /artifacts/:id/sharing", () => {
+	const cookie = randomId(32);
+	beforeAll(async () => {
+		await env.DB.prepare(`INSERT INTO sessions (id_hash, user_id, claims, created_at, expires_at) VALUES (?, ?, '{}', ?, ?)`)
+			.bind(await sha256Hex(cookie), USER, Date.now(), Date.now() + HOUR)
+			.run();
+	});
+
+	async function share(id: string, body: unknown) {
+		const ctx = createExecutionContext();
+		const request = new Request(`${env.APP_ORIGIN}/api/artifacts/${id}/sharing`, {
+			method: "PUT",
+			headers: { cookie: `${sessionCookieName(env)}=${cookie}`, origin: env.APP_ORIGIN, "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+		const res = await worker.fetch(request as never, env, ctx);
+		await waitOnExecutionContext(ctx);
+		return res;
+	}
+
+	it("refuses a visibility that isn't one of the three, and changes nothing", async () => {
+		for (const from of ["private", "link"] as const) {
+			const art = await publish({ visibility: from });
+			const before = await row(art.id);
+			for (const visibility of ["", "public", "Private", " ", 0, false, [], ["link"], {}]) {
+				const res = await share(art.id, { visibility, expires_at: null });
+				expect([visibility, res.status]).toEqual([visibility, 400]);
+			}
+			expect(await row(art.id)).toEqual(before);
+		}
+	});
+
+	it("keeps the visibility when none is given", async () => {
+		const expires_at = Date.now() + HOUR;
+		for (const visibility of [undefined, null]) {
+			const art = await publish({ visibility: "private" });
+			expect((await share(art.id, { visibility, expires_at })).status).toBe(200);
+			expect(await row(art.id)).toMatchObject({ visibility: "private", expires_at, share_epoch: art.share_epoch });
+		}
+	});
+
+	it("sets each of the three", async () => {
+		const art = await publish({ visibility: "private" });
+		for (const body of [{ visibility: "link" }, { visibility: "password", password: PASSWORD }, { visibility: "private" }]) {
+			expect((await share(art.id, body)).status).toBe(200);
+			expect((await row(art.id)).visibility).toBe(body.visibility);
+		}
 	});
 });
