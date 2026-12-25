@@ -1,7 +1,7 @@
 import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
-import { createArtifact, pruneVersions, setSharing, updateArtifact } from "../src/server/artifacts.ts";
+import { createArtifact, pruneVersions, setSharing, trashArtifact, updateArtifact } from "../src/server/artifacts.ts";
 import { sessionCookieName } from "../src/server/auth.ts";
 import { randomId, sha256Hex } from "../src/server/crypto.ts";
 import { ensureSchema } from "../src/server/db.ts";
@@ -152,5 +152,111 @@ describe("GET /api/artifacts/:id", () => {
 		expect(body).toEqual({ error: `Artifact ${art.id} not found` });
 		expect(sql.some((s) => /FROM artifacts\b/.test(s))).toBe(true);
 		expect(sql.filter((s) => /artifact_(versions|files)|password_failures/.test(s))).toEqual([]);
+	});
+});
+
+interface Gallery {
+	items: { id: string; title: string }[];
+	total: number;
+	limit: number;
+	offset: number;
+	stats: { kind: string; n: number; bytes: number }[];
+}
+
+async function gallery(headers: Record<string, string>, query = "", e: Env = env) {
+	const ctx = createExecutionContext();
+	const req = new Request(`${env.APP_ORIGIN}/api/artifacts${query}`, { headers });
+	const res = await worker.fetch(req as Parameters<typeof worker.fetch>[0], e, ctx);
+	await waitOnExecutionContext(ctx);
+	return { status: res.status, body: await res.json<Gallery>() };
+}
+
+/** Three live artifacts of two kinds, plus one in trash and one of someone else's that must never count. */
+async function library() {
+	const [user, other] = [await newUser(), await newUser()];
+	const add = (userId: string, title: string, path: string, content: string, tags?: string[]) =>
+		createArtifact(env, userId, { title, files: [{ path, content }], tags });
+	await add(user.id, "Alpha page", "index.html", "1");
+	const beta = await add(user.id, "Beta page", "index.html", "22", ["Acme"]);
+	await setSharing(env, user.id, beta.id, { visibility: "link" });
+	await add(user.id, "Gamma notes", "notes.md", "4444", ["Acme"]);
+	const gone = await add(user.id, "Trashed page", "index.html", "88888888", ["Acme"]);
+	await trashArtifact(env, user.id, gone.id);
+	await add(other.id, "Beta of another user", "index.html", "x".repeat(16), ["Acme"]);
+	return user;
+}
+
+const isStats = (sql: string) => sql.includes("GROUP BY kind");
+const isCount = (sql: string) => /^SELECT COUNT\(\*\) AS n FROM artifacts/.test(sql);
+const isList = (sql: string) => /FROM artifacts\b[^]*LIMIT \? OFFSET \?/.test(sql);
+
+describe("GET /api/artifacts", () => {
+	it("filters and pages the list, while stats always cover the whole library without trash", async () => {
+		const user = await library();
+		for (const [query, titles, total, limit, offset] of [
+			["", ["Alpha page", "Beta page", "Gamma notes"], 3, 50, 0],
+			["&q=page", ["Alpha page", "Beta page"], 2, 50, 0],
+			["&kind=markdown", ["Gamma notes"], 1, 50, 0],
+			["&visibility=link", ["Beta page"], 1, 50, 0],
+			["&tag=acme", ["Beta page", "Gamma notes"], 2, 50, 0],
+			["&q=nothing", [], 0, 50, 0],
+			["&limit=1&offset=1", ["Beta page"], 3, 1, 1],
+			["&tag=acme&limit=1&offset=1", ["Gamma notes"], 2, 1, 1],
+		] as const) {
+			const { status, body } = await gallery(user.headers, `?sort=title${query}`);
+			expect(status, query).toBe(200);
+			expect(Object.keys(body), query).toEqual(["items", "total", "limit", "offset", "stats", "thumbnails"]);
+			expect(body.items.map((a) => a.title), query).toEqual(titles);
+			expect({ total: body.total, limit: body.limit, offset: body.offset }, query).toEqual({ total, limit, offset });
+			expect(body.stats, query).toEqual([
+				{ kind: "html", n: 2, bytes: 3 },
+				{ kind: "markdown", n: 1, bytes: 4 },
+			]);
+		}
+	});
+
+	it("reads the list, its count and the stats at the same time", async () => {
+		const user = await library();
+		let started = 0;
+		let release!: () => void;
+		const all = new Promise<boolean>((r) => (release = () => r(true)));
+		// Each read waits for the other two to start; one that is only sent after another returns never gets there.
+		const met: boolean[] = [];
+		const e = hookedEnv(async (sql) => {
+			if (!isList(sql) && !isCount(sql) && !isStats(sql)) return;
+			if (++started === 3) release();
+			met.push(await Promise.race([all, new Promise<boolean>((r) => setTimeout(() => r(false), 1000))]));
+		});
+		expect((await gallery(user.headers, "", e)).status).toBe(200);
+		expect(met).toEqual([true, true, true]);
+	});
+
+	it("answers with the usual error when a read fails, leaving no rejection unhandled", async () => {
+		const user = await library();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (ev: PromiseRejectionEvent) => void unhandled.push(ev.reason);
+		addEventListener("unhandledrejection", onUnhandled);
+		try {
+			for (const [name, delays] of [
+				["list", [0, null]],
+				["stats", [null, 0]],
+				["list, then stats", [0, 20]],
+				["stats, then list", [20, 0]],
+			] as const) {
+				const e = hookedEnv(async (sql) => {
+					const delay = isList(sql) ? delays[0] : isStats(sql) ? delays[1] : null;
+					if (delay === null) return;
+					await new Promise((r) => setTimeout(r, delay));
+					throw new Error(`D1 failed: ${name}`);
+				});
+				const { status, body } = await gallery(user.headers, "", e);
+				expect(status, name).toBe(500);
+				expect(body, name).toEqual({ error: "Something went wrong" });
+			}
+			await new Promise((r) => setTimeout(r, 100));
+			expect(unhandled).toEqual([]);
+		} finally {
+			removeEventListener("unhandledrejection", onUnhandled);
+		}
 	});
 });

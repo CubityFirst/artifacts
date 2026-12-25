@@ -78,20 +78,23 @@ api.get("/storage", async (c) => c.json(await storageUsage(c.env, c.get("user").
 
 api.get("/artifacts", async (c) => {
 	const q = c.req.query();
-	const res = await listArtifacts(c.env, c.get("user").id, {
-		q: q.q,
-		kind: q.kind || undefined,
-		visibility: q.visibility || undefined,
-		tag: q.tag || undefined,
-		sort: (["updated", "created", "title", "size"] as const).find((s) => s === q.sort),
-		limit: q.limit ? Number(q.limit) : undefined,
-		offset: q.offset ? Number(q.offset) : undefined,
-	});
-	const stats = await c.env.DB.prepare(
-		`SELECT kind, COUNT(*) AS n, SUM(size_bytes) AS bytes FROM artifacts WHERE user_id = ? AND deleted_at IS NULL GROUP BY kind`,
-	)
-		.bind(c.get("user").id)
-		.all<{ kind: string; n: number; bytes: number }>();
+	const [res, stats] = await Promise.all([
+		listArtifacts(c.env, c.get("user").id, {
+			q: q.q,
+			kind: q.kind || undefined,
+			visibility: q.visibility || undefined,
+			tag: q.tag || undefined,
+			sort: (["updated", "created", "title", "size"] as const).find((s) => s === q.sort),
+			limit: q.limit ? Number(q.limit) : undefined,
+			offset: q.offset ? Number(q.offset) : undefined,
+		}),
+		// The whole library, whatever the filter, so it needn't wait for the list.
+		c.env.DB.prepare(
+			`SELECT kind, COUNT(*) AS n, SUM(size_bytes) AS bytes FROM artifacts WHERE user_id = ? AND deleted_at IS NULL GROUP BY kind`,
+		)
+			.bind(c.get("user").id)
+			.all<{ kind: string; n: number; bytes: number }>(),
+	]);
 	const items = await Promise.all(
 		res.items.map(async (a) => ({
 			...serializeArtifact(c.env, a),
