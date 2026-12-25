@@ -4,7 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, openAsBlob, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, extname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 
 const DEFAULT_SERVER = "https://artifacts.cubityfir.st";
 const MAX_FILE = 50 * 1024 * 1024;
@@ -129,12 +129,16 @@ public struct CREDENTIAL {
 $M = [System.Runtime.InteropServices.Marshal]
 `;
 
-/** Runs one of the fixed scripts below. The credential's name goes in the environment, never into the script. */
+/**
+ * Runs one of the fixed scripts below. The credential's name goes in the environment, never into the script.
+ * PowerShell is started by its full path, in its own folder.
+ */
 function powershell(script, target, input = "") {
+	const cwd = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0");
 	const res = spawnSync(
-		"powershell.exe",
+		win32.join(cwd, "powershell.exe"),
 		["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(PS_CRED + script, "utf16le").toString("base64")],
-		{ input, encoding: "utf8", windowsHide: true, env: { ...process.env, ARTIFACTS_CRED_TARGET: target } },
+		{ cwd, input, encoding: "utf8", windowsHide: true, env: { ...process.env, ARTIFACTS_CRED_TARGET: target } },
 	);
 	if (res.error) throw res.error;
 	return res;
