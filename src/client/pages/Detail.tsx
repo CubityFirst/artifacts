@@ -545,15 +545,17 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 	const save = async () => {
 		setBusy(true);
 		try {
-			// Only what was edited here, so saving one setting doesn't put back others changed elsewhere since. A password
-			// goes with its visibility: on its own it does nothing if the share stopped using one.
+			// Only what was edited here, so saving one setting doesn't put back others changed elsewhere since. While it
+			// shows a password, say so: if the share stopped using one, the save is refused instead of changing an open link.
 			const saved = await api.share(art.id, {
-				visibility: visibility !== art.visibility || newPassword ? visibility : undefined,
+				visibility: visibility === "password" || visibility !== art.visibility ? visibility : undefined,
 				password: newPassword,
 				expires_at: sendExpiry ? expiresMs : undefined,
-				delete_on_expiry: canAutoDelete && deleteOnExpiry !== art.delete_on_expiry ? deleteOnExpiry : undefined,
+				// Goes with a new date, which would otherwise pick up whatever the setting is by now.
+				delete_on_expiry:
+					canAutoDelete && (sendExpiry || deleteOnExpiry !== art.delete_on_expiry) ? deleteOnExpiry : undefined,
 			});
-			// Or the next save would send it, and the visibility, again.
+			// Or the next save would send it again.
 			setPassword("");
 			toast(saved.visibility === "private" ? "Artifact is private" : "Sharing updated");
 			onSaved();

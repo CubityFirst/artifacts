@@ -1172,7 +1172,7 @@ export async function setSharing(env: Env, userId: string, id: string, input: Sh
 			Date.now(),
 		),
 		// A new (or removed) password starts the attempt counters and the owner's failure count from zero.
-		...(newHash || (input.visibility && input.visibility !== "password") ? resetPasswordAttempts(env.DB, id) : []),
+		...(newHash || (art.password_hash && visibility !== "password") ? resetPasswordAttempts(env.DB, id) : []),
 	]);
 	const saved = await getOwnedArtifact(env, userId, id);
 	if (!res.meta.changes) throw new ArtifactError("The sharing settings just changed. Check them and try again.", 409);
