@@ -132,9 +132,16 @@ api.get("/artifacts/:id/thumbnail", async (c) => {
 api.get("/artifacts/:id", async (c) => {
 	const art = await getOwnedArtifact(c.env, c.get("user").id, c.req.param("id"));
 	const requested = Number(c.req.query("version") || 0);
-	const versions = await listVersions(c.env, art.id);
+	// Guess the version so its files load alongside the version list. Only numbers this artifact has already
+	// reached: one published while we read could be in the list but missing from files read a moment earlier.
+	const guess = Number.isInteger(requested) && requested > 0 && requested < art.current_version ? requested : art.current_version;
+	const [versions, guessedFiles, failures] = await Promise.all([
+		listVersions(c.env, art.id),
+		listFiles(c.env, art.id, guess),
+		art.visibility === "password" ? recentFailures(c.env, art.id) : 0,
+	]);
 	const version = versions.some((v) => v.version === requested) ? requested : art.current_version;
-	const files = await listFiles(c.env, art.id, version);
+	const files = version === guess ? guessedFiles : await listFiles(c.env, art.id, version);
 	const viewingVersion = versions.find((v) => v.version === version)!;
 	return c.json({
 		...serializeArtifact(c.env, art),
@@ -146,7 +153,7 @@ api.get("/artifacts/:id", async (c) => {
 		zip_url: `${await previewUrl(c.env, art, version)}?zip=1`,
 		files: files.map((f) => ({ path: f.path, content_type: f.content_type, size: f.size })),
 		versions,
-		failed_password_attempts_24h: art.visibility === "password" ? await recentFailures(c.env, art.id) : 0,
+		failed_password_attempts_24h: failures,
 	});
 });
 
