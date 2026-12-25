@@ -23,6 +23,7 @@ import {
 	storageUsage,
 	TRASH_TTL_MS,
 	trashArtifact,
+	trashArtifacts,
 	updateArtifact,
 	type Visibility,
 } from "./artifacts.ts";
@@ -258,15 +259,7 @@ api.delete("/artifacts/:id", async (c) => {
 api.post("/artifacts/bulk-delete", async (c) => {
 	const { ids } = await c.req.json<{ ids: string[] }>();
 	if (!Array.isArray(ids) || ids.length > 200) throw new ArtifactError("Provide up to 200 ids");
-	const deleted: string[] = [];
-	for (const id of ids) {
-		try {
-			deleted.push((await trashArtifact(c.env, c.get("user").id, String(id))).id);
-		} catch (err) {
-			if (!(err instanceof ArtifactError && err.status === 404)) throw err;
-		}
-	}
-	return c.json({ deleted });
+	return c.json({ deleted: await trashArtifacts(c.env, c.get("user").id, ids.map(String)) });
 });
 
 api.post("/artifacts/bulk-sharing", async (c) => {

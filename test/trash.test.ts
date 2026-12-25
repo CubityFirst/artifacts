@@ -54,15 +54,15 @@ function publish(userId: string, extra: Partial<Parameters<typeof createArtifact
 	});
 }
 
-async function call(request: Request) {
+async function call(request: Request, bindings: Env = env) {
 	const ctx = createExecutionContext();
-	const res = await worker.fetch(request as Parameters<typeof worker.fetch>[0], env, ctx);
+	const res = await worker.fetch(request as Parameters<typeof worker.fetch>[0], bindings, ctx);
 	await waitOnExecutionContext(ctx);
 	return res;
 }
 
 /** Dashboard API call with a session cookie. */
-function dashboard(cookie: string, method: string, path: string, body?: unknown) {
+function dashboard(cookie: string, method: string, path: string, body?: unknown, bindings?: Env) {
 	return call(
 		new Request(`${env.APP_ORIGIN}/api${path}`, {
 			method,
@@ -73,6 +73,7 @@ function dashboard(cookie: string, method: string, path: string, body?: unknown)
 			},
 			body: body !== undefined ? JSON.stringify(body) : undefined,
 		}),
+		bindings,
 	);
 }
 
@@ -266,6 +267,103 @@ describe("dashboard and MCP deletes move to trash", () => {
 		expect((await mcp(token, "update_artifact", { id: art.id, title: "x" })).isError).toBe(true);
 		expect((await mcp(token, "set_artifact_sharing", { id: art.id, visibility: "link" })).isError).toBe(true);
 		expect((await mcp(token, "delete_artifact", { id: art.id })).isError).toBe(true);
+	});
+});
+
+describe("bulk delete", () => {
+	const bulkDelete = (cookie: string, body: unknown, bindings?: Env) =>
+		dashboard(cookie, "POST", "/artifacts/bulk-delete", body, bindings);
+
+	it("changes each selected artifact exactly as a single delete does, and nothing else", async () => {
+		const user = await newUser();
+		const shared = { visibility: "password", password: "hunter22", tags: ["acme"] } satisfies Partial<Parameters<typeof createArtifact>[2]>;
+		const single = await publish(user.id, shared);
+		const bulk = await publish(user.id, shared);
+		const unselected = await publish(user.id);
+		const before = { single: (await row(single.id))!, bulk: (await row(bulk.id))!, unselected: await row(unselected.id) };
+		await trashArtifact(env, user.id, single.id);
+		expect((await bulkDelete(user.cookie, { ids: [bulk.id] })).status).toBe(200);
+
+		const changed = (from: ArtifactRow, to: ArtifactRow) =>
+			Object.fromEntries(Object.entries(to).filter(([k, v]) => v !== from[k as keyof ArtifactRow]));
+		const expected = { deleted_at: expect.any(Number), visibility: "private", password_hash: null, share_epoch: 1 };
+		expect(changed(before.single, (await row(single.id))!)).toEqual(expected);
+		expect(changed(before.bulk, (await row(bulk.id))!)).toEqual(expected);
+		expect(await row(unselected.id)).toEqual(before.unselected);
+
+		expect(await blobCount(bulk.id)).toBe(1);
+		expect(await restoreFromTrash(env, user.id, bulk.id)).toMatchObject({ visibility: "private", deleted_at: null });
+		expect((await listArtifacts(env, user.id, { tag: "acme" })).items.map((a) => a.id)).toEqual([bulk.id]);
+	});
+
+	it("returns what it moved in the order sent, each once, and skips the rest", async () => {
+		const user = await newUser();
+		const other = await newUser();
+		const theirs = await publish(other.id);
+		const trashed = await publish(user.id);
+		await trashArtifact(env, user.id, trashed.id);
+		await backdate(trashed.id, 1000);
+		const untouched = { theirs: await row(theirs.id), trashed: await row(trashed.id) };
+		const mine: string[] = [];
+		for (let i = 0; i < 4; i++) mine.push((await publish(user.id)).id);
+		// Neither insertion order nor id order, so only the request's order can produce it.
+		const sorted = mine.toSorted();
+		const order = [sorted[2], sorted[0], sorted[3], sorted[1]];
+
+		const ids = [order[0], theirs.id, order[1], "nope", order[0], trashed.id, order[2], `${mine[0]} `, order[3], order[1]];
+		const res = await bulkDelete(user.cookie, { ids });
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ deleted: order });
+		expect(await row(theirs.id)).toEqual(untouched.theirs);
+		// Not trashed again: that would restart its 30 days.
+		expect(await row(trashed.id)).toEqual(untouched.trashed);
+		expect(await (await bulkDelete(user.cookie, { ids })).json()).toEqual({ deleted: [] });
+	});
+
+	it("handles unusual ids and bodies", async () => {
+		const user = await newUser();
+		const art = await publish(user.id);
+		for (const body of [{}, { ids: null }, { ids: art.id }, { ids: { length: 1 } }, { ids: Array(201).fill(art.id) }, [art.id]]) {
+			const res = await bulkDelete(user.cookie, body);
+			expect(res.status).toBe(400);
+			expect(await res.json()).toEqual({ error: "Provide up to 200 ids" });
+		}
+		expect(await (await bulkDelete(user.cookie, { ids: [] })).json()).toEqual({ deleted: [] });
+		const near = [`${art.id}\0`, `${art.id}\0x`, `"${art.id}"`, null, 5, {}, [art.id, art.id]];
+		expect(await (await bulkDelete(user.cookie, { ids: near })).json()).toEqual({ deleted: [] });
+		expect((await row(art.id))!.deleted_at).toBeNull();
+
+		// Ids are read with String(), so a number and a one-item list both name an artifact.
+		const numeric = await publish(user.id);
+		await env.DB.batch([
+			env.DB.prepare(`PRAGMA defer_foreign_keys = on`),
+			env.DB.prepare(`UPDATE artifacts SET id = '123' WHERE id = ?`).bind(numeric.id),
+			env.DB.prepare(`UPDATE artifact_versions SET artifact_id = '123' WHERE artifact_id = ?`).bind(numeric.id),
+			env.DB.prepare(`UPDATE artifact_files SET artifact_id = '123' WHERE artifact_id = ?`).bind(numeric.id),
+		]);
+		const most = [123, ...Array(198).fill("nope"), [art.id]];
+		expect(await (await bulkDelete(user.cookie, { ids: most })).json()).toEqual({ deleted: ["123", art.id] });
+	});
+
+	it("runs as many statements for a large selection as for one artifact", async () => {
+		const user = await newUser();
+		const ids: string[] = [];
+		for (let i = 0; i < 6; i++) ids.push((await publish(user.id)).id);
+		const statements = async (selection: string[]) => {
+			let n = 0;
+			const DB = new Proxy(env.DB, {
+				get(target, prop) {
+					if (prop === "prepare") n++;
+					const value = Reflect.get(target, prop);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			const bindings = new Proxy(env, { get: (target, key) => (key === "DB" ? DB : Reflect.get(target, key)) });
+			const res = await bulkDelete(user.cookie, { ids: selection }, bindings);
+			expect(await res.json()).toEqual({ deleted: selection });
+			return n;
+		};
+		expect(await statements(ids.slice(1))).toBe(await statements(ids.slice(0, 1)));
 	});
 });
 
