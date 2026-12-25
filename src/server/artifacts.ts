@@ -1124,55 +1124,59 @@ export interface SharingInput {
 	delete_on_expiry?: boolean;
 }
 
+/**
+ * Changes only the settings present in `input`. The UPDATE works them out from the row as it is when it runs, not from
+ * the copy read here to validate the request, so two changes made at the same time both apply.
+ */
 export async function setSharing(env: Env, userId: string, id: string, input: SharingInput): Promise<ArtifactRow> {
 	const art = await getOwnedArtifact(env, userId, id);
 	const visibility = input.visibility ?? art.visibility;
-	let passwordHash = art.password_hash;
-	let bumpEpoch = false;
+	let newHash: string | null = null;
 	if (visibility === "password") {
-		if (input.password) {
-			passwordHash = await hashPassword(checkPassword(input.password));
-			bumpEpoch = true;
-		} else if (!passwordHash) {
-			throw new ArtifactError("Set a password to use password visibility");
-		}
-	} else {
-		passwordHash = null;
+		if (input.password) newHash = await hashPassword(checkPassword(input.password));
+		else if (!art.password_hash) throw new ArtifactError("Set a password to use password visibility");
 	}
-	if (visibility !== art.visibility) bumpEpoch = true;
-	if (input.regenerate_link) bumpEpoch = true;
-	let expiresAt = art.expires_at;
-	if (input.expires_at !== undefined) {
-		if (input.expires_at !== null && (!Number.isFinite(input.expires_at) || input.expires_at <= Date.now())) {
-			throw new ArtifactError("expires_at must be a future timestamp (ms) or null");
-		}
-		expiresAt = input.expires_at;
+	if (input.expires_at != null && (!Number.isFinite(input.expires_at) || input.expires_at <= Date.now())) {
+		throw new ArtifactError("expires_at must be a future timestamp (ms) or null");
 	}
-	let deleteOnExpiry = input.delete_on_expiry ?? !!art.delete_on_expiry;
-	if (expiresAt === null) {
-		if (input.delete_on_expiry) throw new ArtifactError("Set an expiry to delete the artifact when it expires");
-		// "Never expires" keeps the artifact, even one that was temporary.
-		deleteOnExpiry = false;
+	if (input.delete_on_expiry && (input.expires_at === undefined ? art.expires_at : input.expires_at) === null) {
+		throw new ArtifactError("Set an expiry to delete the artifact when it expires");
 	}
-	await env.DB.batch([
+	// The settings as they will be: the ones given, and the row's own for the rest.
+	const nextVisibility = "COALESCE(?2, visibility)";
+	const nextExpiry = "IIF(?4, ?5, expires_at)";
+	const [res] = await env.DB.batch([
 		env.DB.prepare(
-			`UPDATE artifacts SET visibility = ?, password_hash = ?, expires_at = ?, delete_on_expiry = ?, slug = ?,
-			   share_epoch = share_epoch + ?, updated_at = ?
-			 WHERE id = ? AND deleted_at IS NULL`,
+			// "Never expires" keeps the artifact, even one that was temporary. The last three conditions repeat the checks
+			// above for a row that has changed since, so a new password is never dropped without saying so.
+			`UPDATE artifacts SET
+			   visibility = ${nextVisibility},
+			   password_hash = CASE ${nextVisibility} WHEN 'password' THEN COALESCE(?3, password_hash) END,
+			   expires_at = ${nextExpiry},
+			   delete_on_expiry = IIF(${nextExpiry} IS NULL, 0, COALESCE(?6, delete_on_expiry)),
+			   slug = COALESCE(?7, slug),
+			   share_epoch = share_epoch + (?7 IS NOT NULL OR ?3 IS NOT NULL OR ${nextVisibility} <> visibility),
+			   updated_at = ?8
+			 WHERE id = ?1 AND deleted_at IS NULL
+			   AND (${nextVisibility} <> 'password' OR COALESCE(?3, password_hash) IS NOT NULL)
+			   AND (?3 IS NULL OR ${nextVisibility} = 'password')
+			   AND (COALESCE(?6, 0) = 0 OR ${nextExpiry} IS NOT NULL)`,
 		).bind(
-			visibility,
-			passwordHash,
-			expiresAt,
-			deleteOnExpiry ? 1 : 0,
-			input.regenerate_link ? randomId(12) : art.slug,
-			bumpEpoch ? 1 : 0,
-			Date.now(),
 			id,
+			input.visibility ?? null,
+			newHash,
+			input.expires_at === undefined ? 0 : 1,
+			input.expires_at ?? null,
+			input.delete_on_expiry == null ? null : Number(input.delete_on_expiry),
+			input.regenerate_link ? randomId(12) : null,
+			Date.now(),
 		),
 		// A new (or removed) password starts the attempt counters and the owner's failure count from zero.
-		...(passwordHash !== art.password_hash ? resetPasswordAttempts(env.DB, id) : []),
+		...(newHash || (art.password_hash && visibility !== "password") ? resetPasswordAttempts(env.DB, id) : []),
 	]);
-	return getOwnedArtifact(env, userId, id);
+	const saved = await getOwnedArtifact(env, userId, id);
+	if (!res.meta.changes) throw new ArtifactError("The sharing settings just changed. Check them and try again.", 409);
+	return saved;
 }
 
 /**

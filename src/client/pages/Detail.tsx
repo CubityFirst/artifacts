@@ -533,9 +533,11 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 	const sendExpiry = visibility !== "private" && (expires !== initialExpires || art.expired);
 	// Auto-delete rides on the link's expiry, so it is only offered (and sent) while a shared link has a date.
 	const canAutoDelete = visibility !== "private" && !!expiresMs;
+	// One typed before switching to another option isn't part of the change.
+	const newPassword = (visibility === "password" && password) || undefined;
 	const dirty =
 		visibility !== art.visibility ||
-		!!password ||
+		!!newPassword ||
 		sendExpiry ||
 		(canAutoDelete && deleteOnExpiry !== art.delete_on_expiry);
 	const needsPassword = visibility === "password" && !art.has_password && !password;
@@ -543,13 +545,19 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 	const save = async () => {
 		setBusy(true);
 		try {
-			await api.share(art.id, {
-				visibility,
-				password: password || undefined,
+			// Only what was edited here, so saving one setting doesn't put back others changed elsewhere since. While it
+			// shows a password, say so: if the share stopped using one, the save is refused instead of changing an open link.
+			const saved = await api.share(art.id, {
+				visibility: visibility === "password" || visibility !== art.visibility ? visibility : undefined,
+				password: newPassword,
 				expires_at: sendExpiry ? expiresMs : undefined,
-				delete_on_expiry: canAutoDelete ? deleteOnExpiry : undefined,
+				// Goes with a new date, which would otherwise pick up whatever the setting is by now.
+				delete_on_expiry:
+					canAutoDelete && (sendExpiry || deleteOnExpiry !== art.delete_on_expiry) ? deleteOnExpiry : undefined,
 			});
-			toast(visibility === "private" ? "Artifact is private" : "Sharing updated");
+			// Or the next save would send it again.
+			setPassword("");
+			toast(saved.visibility === "private" ? "Artifact is private" : "Sharing updated");
 			onSaved();
 		} catch (err) {
 			toast(err instanceof Error ? err.message : "Couldn't update sharing", "error");
