@@ -251,7 +251,7 @@ export function GalleryPage() {
 					) : null}
 					<div className="chips" role="group" aria-label="Filter by type">
 						<button type="button" className="chip" aria-pressed={!kind} onClick={() => setParam("kind", "")}>
-							All
+							All types
 						</button>
 						{totals.kinds.map((s) => (
 							<button
@@ -318,7 +318,7 @@ export function GalleryPage() {
 					>
 						<Icon name="lock" size={16} /> Make private
 					</button>
-					<button type="button" className="btn btn-danger" onClick={() => setConfirm(true)}>
+					<button type="button" className="btn btn-danger-ghost" onClick={() => setConfirm(true)}>
 						<Icon name="trash" size={16} /> Move to trash
 					</button>
 					<button type="button" className="icon-btn" aria-label="Clear selection" onClick={() => setSelected(new Set())}>
@@ -356,7 +356,7 @@ export function GalleryPage() {
 								<h3 title={a.title}>{a.title}</h3>
 								<div className="card-meta">
 									<span className="kind-tag">
-										<Icon name={kindIcon(a.kind)} size={13} />
+										<Icon name={kindIcon(a.kind)} size={14} />
 										{KIND_LABEL[a.kind]}
 									</span>
 									{a.delete_on_expiry && a.expires_at ? (
@@ -554,7 +554,7 @@ export function VisibilityBadge({ artifact }: { artifact: Pick<Artifact, "visibi
 	const expired = artifact.expired;
 	return (
 		<span className={`vis vis-${expired ? "expired" : artifact.visibility}`}>
-			<Icon name={artifact.visibility === "password" ? "key" : "globe"} size={12} />
+			<Icon name={artifact.visibility === "password" ? "key" : "globe"} size={14} />
 			{expired ? "Expired" : artifact.visibility === "password" ? "Password" : "Shared"}
 		</span>
 	);
@@ -567,7 +567,7 @@ function CardStatus({ artifact: a }: { artifact: Artifact }) {
 	const icon = a.visibility === "private" ? "lock" : a.visibility === "password" ? "key" : "globe";
 	return (
 		<span className={`card-status card-status-${state}`} title={label}>
-			<Icon name={icon} size={12} />
+			<Icon name={icon} size={14} />
 			{state === "private" ? <span className="sr-only">{label}</span> : label}
 		</span>
 	);
