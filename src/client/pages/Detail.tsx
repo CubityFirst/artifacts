@@ -154,7 +154,7 @@ export function DetailPage({ id }: { id: string }) {
 						<div className="sk sk-title" style={{ width: 260, height: 18 }} />
 						<div className="sk sk-meta" style={{ width: 180 }} />
 					</div>
-					<div className="sk" style={{ width: 96, height: 28 }} />
+					<div className="sk" style={{ width: 96, height: 36 }} />
 				</header>
 				<div className="detail-body">
 					<section className="preview">
@@ -180,13 +180,13 @@ export function DetailPage({ id }: { id: string }) {
 		<div className="detail">
 			<header className="detail-bar">
 				<Link href="/" className="icon-btn" aria-label="Back to artifacts" title="Back to artifacts">
-					<Icon name="back" />
+					<Icon name="back" size={20} />
 				</Link>
 				<div className="detail-title">
 					<TitleEditor art={art} onSaved={reload} />
 					<div className="detail-sub">
 						<span className="kind-tag">
-							<Icon name={kindIcon(art.kind)} size={13} />
+							<Icon name={kindIcon(art.kind)} size={14} />
 							{KIND_LABEL[art.kind]}
 						</span>
 						<VisibilityBadge artifact={art} />
@@ -278,7 +278,7 @@ export function DetailPage({ id }: { id: string }) {
 						title={panel.tab ? "Close panel (Esc)" : "Details, versions and files"}
 						onClick={(e) => panel.toggle(null, e.currentTarget)}
 					>
-						<Icon name="panel" size={18} />
+						<Icon name="panel" size={16} />
 					</button>
 				</div>
 			</header>
@@ -633,7 +633,7 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 							checked={visibility === o.value}
 							onChange={() => setVisibility(o.value)}
 						/>
-						<Icon name={o.icon} size={18} />
+						<Icon name={o.icon} size={20} />
 						<span>
 							<strong>{o.title}</strong>
 							<span className="muted">{o.body}</span>
@@ -748,7 +748,7 @@ function SharePanel({ art, onSaved }: { art: ArtifactDetail; onSaved: () => void
 						access.
 					</p>
 					<button type="button" className="btn btn-sm" onClick={() => setConfirmRegen(true)}>
-						<Icon name="link" size={15} /> Regenerate link
+						<Icon name="link" size={16} /> Regenerate link
 					</button>
 				</div>
 			) : null}
@@ -800,7 +800,7 @@ function DetailsPanel({ art, onSaved, onDelete }: { art: ArtifactDetail; onSaved
 					<span className="saved" role="status">
 						{saved ? (
 							<>
-								<Icon name="check" size={13} /> Saved
+								<Icon name="check" size={14} /> Saved
 							</>
 						) : (
 							"Saves when you click away"
@@ -916,7 +916,7 @@ function VersionsPanel({
 			{/* Also here because the top bar's preview tools are hidden on phones. */}
 			{compareHref ? (
 				<Link href={compareHref} className="btn btn-sm versions-compare">
-					<Icon name="compare" size={15} /> Compare versions
+					<Icon name="compare" size={16} /> Compare versions
 				</Link>
 			) : null}
 			<ol className="versions">
@@ -951,13 +951,13 @@ function VersionsPanel({
 									</button>
 									<button
 										type="button"
-										className="icon-btn version-delete"
+										className="icon-btn icon-btn-sm version-delete"
 										aria-label={`Delete v${v.version}`}
 										title={`Delete v${v.version} to free space`}
 										disabled={restoring !== null}
 										onClick={() => onPrune({ version: v.version })}
 									>
-										<Icon name="trash" size={15} />
+										<Icon name="trash" size={16} />
 									</button>
 								</>
 							)}
@@ -1118,7 +1118,7 @@ function FilesPanel({ art }: { art: ArtifactDetail }) {
 							{f.path === art.viewing_entry ? <span className="pill">entry</span> : null}
 						</a>
 						<span className="muted file-size">{formatBytes(f.size)}</span>
-						<a href={`${href}?download=1`} className="icon-btn" aria-label={`Download ${f.path}`} title="Download">
+						<a href={`${href}?download=1`} className="icon-btn icon-btn-sm" aria-label={`Download ${f.path}`} title="Download">
 							<Icon name="download" size={16} />
 						</a>
 					</li>

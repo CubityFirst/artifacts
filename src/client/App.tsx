@@ -149,7 +149,7 @@ function Shell() {
 								title={`${collapsed ? "Expand" : "Collapse"} sidebar ([)`}
 								onClick={toggleSidebar}
 							>
-								<Icon name="sidebar" />
+								<Icon name="sidebar" size={20} />
 							</button>
 						</div>
 						<nav aria-label="Main">
@@ -161,7 +161,7 @@ function Shell() {
 									aria-current={n.active ? "page" : undefined}
 									title={collapsed ? n.label : undefined}
 								>
-									<Icon name={n.icon} />
+									<Icon name={n.icon} size={20} />
 									<span>{n.label}</span>
 								</Link>
 							))}
@@ -172,7 +172,7 @@ function Shell() {
 								aria-current={pathname === "/settings" ? "page" : undefined}
 								title={collapsed ? "Connect & settings" : undefined}
 							>
-								<Icon name="plug" />
+								<Icon name="plug" size={20} />
 								<span>Connect &amp; settings</span>
 							</Link>
 							{me.user.is_admin ? (
@@ -182,7 +182,7 @@ function Shell() {
 									aria-current={pathname === "/admin" ? "page" : undefined}
 									title={collapsed ? "Admin" : undefined}
 								>
-									<Icon name="shield" />
+									<Icon name="shield" size={20} />
 									<span>Admin</span>
 								</Link>
 							) : null}
@@ -206,7 +206,7 @@ function Shell() {
 									window.location.href = await api.logout();
 								}}
 							>
-								<Icon name="logout" />
+								<Icon name="logout" size={20} />
 							</button>
 						</div>
 					</aside>

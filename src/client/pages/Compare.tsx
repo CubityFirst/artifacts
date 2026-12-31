@@ -117,7 +117,7 @@ export function ComparePage({ id }: { id: string }) {
 		<div className="detail compare">
 			<header className="detail-bar compare-bar">
 				<Link href={`/a/${id}`} className="icon-btn" aria-label="Back to the artifact" title="Back to the artifact">
-					<Icon name="back" />
+					<Icon name="back" size={20} />
 				</Link>
 				<div className="detail-title">
 					<h1 className="compare-title">Compare versions</h1>
@@ -399,7 +399,7 @@ function VisualCompare({
 						onLostPointerCapture={() => setDragging(false)}
 					>
 						<span className="swipe-knob" aria-hidden="true">
-							<Icon name="code" size={16} />
+							<Icon name="swipe" size={16} />
 						</span>
 					</div>
 				) : null}
@@ -576,7 +576,7 @@ function Changes({ id, cmp, hidden }: { id: string; cmp: Comparison; hidden: boo
 					<>
 						<button
 							type="button"
-							className="btn btn-sm btn-quiet change-more"
+							className="btn btn-sm change-more"
 							aria-expanded={showUnchanged}
 							onClick={() => setShowUnchanged((s) => !s)}
 						>

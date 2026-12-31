@@ -146,9 +146,17 @@ const PATHS: Record<string, ReactNode> = {
 			<rect x="13.5" y="4" width="7.5" height="16" rx="1.5" />
 		</>
 	),
+	// Drag either way: the handle between two versions.
+	swipe: <path d="m8 8-4 4 4 4M16 8l4 4-4 4M4 12h16" />,
 	swap: <path d="M4 8h15l-4-4M20 16H5l4 4" />,
 	// Kind glyphs
-	html: <path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14" />,
+	// A browser window, so a web page isn't mistaken for source code.
+	html: (
+		<>
+			<rect x="3" y="4" width="18" height="16" rx="2" />
+			<path d="M3 9h18M6.5 6.5v.01M9.5 6.5v.01" />
+		</>
+	),
 	markdown: (
 		<>
 			<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" />
@@ -191,7 +199,10 @@ const PATHS: Record<string, ReactNode> = {
 	),
 };
 
-export function Icon({ name, size = 18, className }: { name: string; size?: number; className?: string }) {
+/** 14 beside small text, 16 in buttons, 20 for navigation and option cards, 28 in empty states and placeholders. */
+type IconSize = 14 | 16 | 20 | 28;
+
+export function Icon({ name, size = 16, className }: { name: string; size?: IconSize; className?: string }) {
 	return (
 		<svg
 			className={className}
@@ -200,7 +211,8 @@ export function Icon({ name, size = 18, className }: { name: string; size?: numb
 			viewBox="0 0 24 24"
 			fill="none"
 			stroke="currentColor"
-			strokeWidth={1.75}
+			// 1.5px on screen at every size, so icons of different sizes look like one set.
+			strokeWidth={(1.5 * 24) / size}
 			strokeLinecap="round"
 			strokeLinejoin="round"
 			aria-hidden="true"
@@ -226,7 +238,7 @@ export function Avatar({ name, src, size = 32 }: { name: string; src?: string | 
 	let hue = 0;
 	for (const ch of name) hue = (hue * 31 + ch.charCodeAt(0)) % 360;
 	return (
-		<span className="avatar" style={{ width: size, height: size, fontSize: size * 0.4, "--hue": hue } as React.CSSProperties}>
+		<span className="avatar" style={{ width: size, height: size, fontSize: size < 40 ? "var(--text-xs)" : "var(--text-xl)", "--hue": hue } as React.CSSProperties}>
 			{src && !failed ? (
 				<img src={src} alt="" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
 			) : (

@@ -64,7 +64,7 @@ function Tokens({ onCreated }: { onCreated: (token: string) => void }) {
 				</p>
 			</div>
 			<form
-				className="row"
+				className="row token-form"
 				onSubmit={async (e) => {
 					e.preventDefault();
 					try {
@@ -101,7 +101,7 @@ function Tokens({ onCreated }: { onCreated: (token: string) => void }) {
 			{created ? (
 				<div className="token-reveal" role="status">
 					<div className="token-reveal-head">
-						<Icon name="key" size={18} />
+						<Icon name="key" size={16} />
 						<strong>Token created. Copy it now.</strong>
 					</div>
 					<p>
@@ -234,7 +234,7 @@ function Connect({ token }: { token: string | null }) {
 				<code className="grow">{url}</code>
 				<CopyButton value={url} iconOnly label="Copy MCP URL" className="icon-btn" />
 			</div>
-			<div className="tabs tabs-inline" role="tablist" aria-label="Client">
+			<div className="tabs tabs-inline tabs-wrap" role="tablist" aria-label="Client">
 				{clients.map((c) => (
 					<button key={c.id} type="button" role="tab" aria-selected={c.id === active} onClick={() => setActive(c.id)}>
 						{c.name}
@@ -361,7 +361,7 @@ function Storage() {
 					{usage.trash_bytes > 0 ? (
 						<div>
 							<Link href="/trash" className="btn btn-sm">
-								<Icon name="trash" size={15} /> Review trash
+								<Icon name="trash" size={16} /> Review trash
 							</Link>
 						</div>
 					) : null}

@@ -92,7 +92,7 @@ export function SidebarTags({ onGallery }: { onGallery: boolean }) {
 								aria-current={active ? "true" : undefined}
 								title={active ? `Showing "${t.name}". Click to show everything.` : t.name}
 							>
-								<Icon name="tag" size={15} />
+								<Icon name="tag" size={16} />
 								<span className="tag-name">{t.name}</span>
 								<span className="tag-count">{t.count}</span>
 							</Link>
@@ -106,7 +106,7 @@ export function SidebarTags({ onGallery }: { onGallery: boolean }) {
 									setEditing(t);
 								}}
 							>
-								<Icon name="pencil" size={13} />
+								<Icon name="pencil" size={14} />
 							</button>
 						</li>
 					);
@@ -140,7 +140,7 @@ export function SidebarTags({ onGallery }: { onGallery: boolean }) {
 						<p className="hint">Using another tag's name merges the two.</p>
 						<div className="subtle-section">
 							<button type="button" className="btn btn-sm btn-danger-ghost" onClick={() => setConfirmDelete(true)}>
-								<Icon name="trash" size={15} /> Delete tag
+								<Icon name="trash" size={16} /> Delete tag
 							</button>
 						</div>
 					</div>
@@ -229,7 +229,7 @@ export function TagInput({
 						disabled={disabled}
 						onClick={() => onChange(value.filter((v) => v !== t))}
 					>
-						<Icon name="close" size={12} />
+						<Icon name="close" size={14} />
 					</button>
 				</span>
 			))}

@@ -133,7 +133,7 @@ export function TrashPage() {
 									<td className="actions">
 										<div className="trash-actions">
 											<button type="button" className="btn btn-sm" disabled={busy === a.id} onClick={() => restore(a)}>
-												<Icon name="history" size={15} /> Restore
+												<Icon name="history" size={16} /> Restore
 											</button>
 											<button
 												type="button"
